@@ -137,7 +137,7 @@ class Pipeline(unittest.TestCase):
         with patch.multiple(watch, DIR=self.root, CONFIG=config, STATUS_FILE=status,
                             LOCK_FILE=self.root / "lock", STATE_FILE=self.root / "state",
                             REPORT_FILE=self.root / "report", probe_node=probe,
-                            get_haproxy_statuses=lambda: statuses), \
+                            get_haproxy_statuses=lambda failures=None: statuses), \
                 patch.object(watch, "hap_cmd") as command, patch.object(time, "sleep"), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(watch.main(), 0)

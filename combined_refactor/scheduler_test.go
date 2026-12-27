@@ -97,3 +97,16 @@ func TestNSBWebSocketUIFieldsAndPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestPeakSupplementBetweenScheduledRuns(t *testing.T) {
+	cfg := scheduleConfig{Enabled: true, Times: []string{"02:30", "12:30", "19:25", "20:10", "21:30"}}
+	for _, tc := range []struct {
+		hour, minute int
+		want         string
+	}{{19, 25, "20:10"}, {20, 9, "20:10"}, {20, 10, "21:30"}, {21, 30, "02:30"}} {
+		now := time.Date(2026, 1, 12, tc.hour, tc.minute, 0, 0, schedulerLocation())
+		if got := nextScheduledRun(cfg, now).Format("15:04"); got != tc.want {
+			t.Fatalf("after %v: next run %s, want %s", now, got, tc.want)
+		}
+	}
+}

@@ -2,6 +2,7 @@
 """Consume authoritative CFData Google proxy measurements; never download probes."""
 import datetime, fcntl, ipaddress, json, math, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
+import cf_stability
 
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
@@ -22,8 +23,12 @@ def expected_source_ip():
     return str(ipaddress.IPv4Address(os.environ['CFDATA_SOURCE_IP']))
 
 
-def node_score(n):
+def raw_score(n):
     return float(n['minimumMbps']) / (max(100.0, float(n.get('wsAverageMilliseconds', 500.0))) ** 0.35)
+
+
+def node_score(n):
+    return raw_score(n) * n.get('stability', {}).get('factor', 1.0)
 
 
 def endpoint(value):
@@ -53,7 +58,7 @@ def cap_slash24(items, limit, min_fill=0):
     return picked
 
 
-def validate_source(payload, now=None):
+def validate_source(payload, now=None, history_dir=None):
     now = time.time() if now is None else now
     if payload.get('schema') != 3 or payload.get('producer') != 'CFData-WEB' or payload.get('sourceIP') != expected_source_ip():
         raise ValueError('unrecognized CFData measurement source')
@@ -99,6 +104,17 @@ def validate_source(payload, now=None):
             speeds.append(speed)
         if not math.isclose(float(node['minimumMbps']), min(speeds), rel_tol=1e-6):
             raise ValueError('minimum speed mismatch')
+
+    nodes = [dict(n) for n in nodes]
+    for node in nodes:
+        node.pop('stability', None)
+    if history_dir is not None:
+        try:
+            scores = cf_stability.scores(history_dir, generated, [n['endpoint'] for n in nodes])
+            for node in nodes:
+                node['stability'] = scores.get(node['endpoint'], {'factor': 1.0})
+        except (OSError, cf_stability.sqlite3.Error, ValueError):
+            print('History unavailable; using current measurements only', file=sys.stderr)
 
     ordered = sorted(nodes, key=lambda n: (-node_score(n), -n['minimumMbps'], n['endpoint']))
     limit = int(os.environ.get('CF_HAPROXY_MAX_NODES', '10'))
@@ -155,7 +171,11 @@ def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=P
     eligible = [n for n in nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= max_ws_ms]
     pool = eligible if eligible else list(nodes)
     top_score = max(node_score(n) for n in pool)
-    cutoff = top_score * ratio
+    raw_top = max(raw_score(n) for n in pool)
+
+    def meets(n, fraction):
+        return node_score(n) >= top_score * fraction and raw_score(n) >= raw_top * fraction
+
     # Diversify eligible primaries. Keep one fast alternate if the normal tier collapses to one /24.
     def net(n):
         return n['endpoint'].rsplit('.', 1)[0]
@@ -164,16 +184,16 @@ def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=P
     for n in pool:
         if len(primary) >= max_count: break
         if net(n) in used: continue
-        if len(primary) >= min_count and node_score(n) < cutoff: continue
+        if len(primary) >= min_count and not meets(n, ratio): continue
         primary.append(n)
         used.add(net(n))
     if len(primary) == 1 and max_count >= 2 and len(nodes) >= 3:
         alt = next((n for n in nodes if net(n) not in used
                     and float(n['minimumMbps']) >= 60
                     and float(n['wsAverageMilliseconds']) <= max_ws_ms
-                    and node_score(n) >= top_score * 0.50), None)
+                    and meets(n, 0.50)), None)
         if alt is None:
-            alt = next((n for n in pool if n not in primary and node_score(n) >= cutoff), None)
+            alt = next((n for n in pool if n not in primary and meets(n, ratio)), None)
         if alt is not None: primary.append(alt)
     primary_eps = {n['endpoint'] for n in primary}
     backups = [n for n in nodes if n['endpoint'] not in primary_eps]
@@ -245,7 +265,7 @@ def main():
             return 0
         try:
             source = fetch_source()
-            all_nodes, apac_nodes = validate_source(source)
+            all_nodes, apac_nodes = validate_source(source, history_dir=DIR)
             changed = apply(build(TEMPLATE.read_text(), all_nodes, apac_nodes))
             atomic(DIR / 'source.json', json.dumps(source, indent=2) + '\n')
             status = {
@@ -258,6 +278,8 @@ def main():
                 'speedURL': URL,
                 'sourceGeneratedAt': source['generatedAt'],
                 'healthyCount': len(all_nodes),
+                'historyOK': all('stability' in n for n in all_nodes),
+                'historyRated': sum(n.get('stability', {}).get('samples', 0) > 0 for n in all_nodes),
                 'apacCount': len(apac_nodes),
                 'changed': changed,
                 'probes': [],
@@ -276,7 +298,7 @@ def main():
         status['checkedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
         summary = {k: status[k] for k in (
-            'ok', 'changed', 'healthyCount', 'apacCount', 'sourceGeneratedAt', 'checkedAt'
+            'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated', 'sourceGeneratedAt', 'checkedAt'
         ) if k in status}
         print(json.dumps(summary), flush=True)
         return 0 if status['ok'] else 1

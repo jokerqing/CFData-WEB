@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+import cf_stability
 
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
@@ -25,6 +26,7 @@ ADMIN_SOCK = '/run/haproxy/admin.sock'
 BACKEND = 'cloudflare_nodes'
 
 PROBE_BYTES = 6_000_000
+PEAK_BYTES = 4_000_000
 MIN_BYTES = 3_000_000
 USABLE_MIN_BYTES = 1_500_000
 MAX_TTFB_SEC = 3.5
@@ -107,18 +109,22 @@ def parse_backend_servers(cfg_text: str):
     return primaries, ipv4_backups, other_backups
 
 
-def get_haproxy_statuses() -> dict[str, str]:
+def get_haproxy_statuses(failures=None) -> dict[str, str]:
     raw = hap_cmd('show stat')
     statuses = {}
     reader = csv.DictReader(io.StringIO(raw.lstrip('# ')))
     for row in reader:
         if row.get('pxname') == BACKEND and row.get('svname') not in (None, '', 'BACKEND', 'FRONTEND'):
             statuses[row['svname']] = (row.get('status') or '').strip()
+            if failures is not None and (row.get('chkfail') or '').isdigit():
+                failures[row['svname']] = int(row['chkfail'])
     return statuses
 
 
 def probe_node(ip: str, port: int) -> dict:
-    url = 'https://speed.cloudflare.com/__down?bytes=' + str(PROBE_BYTES) if port == 443 else f'https://speed.cloudflare.com:{port}/__down?bytes={PROBE_BYTES}'
+    size = PEAK_BYTES if cf_stability.peak(time.time()) else PROBE_BYTES
+    authority = 'speed.cloudflare.com' if port == 443 else f'speed.cloudflare.com:{port}'
+    url = f'https://{authority}/__down?bytes={size}'
     cmd = [
         'curl', '-4',
         '--resolve', f'speed.cloudflare.com:{port}:{ip}',
@@ -200,7 +206,9 @@ def main() -> int:
             return 0
 
         primaries, ipv4_backups, other_backups = parse_backend_servers(CONFIG.read_text())
-        statuses = get_haproxy_statuses()
+        observed = int(time.time())
+        failures = {}
+        statuses = get_haproxy_statuses(failures)
         source_gen = read_json(STATUS_FILE, {}).get('sourceGeneratedAt', 0)
 
         state = read_json(STATE_FILE, {'sourceGeneratedAt': source_gen, 'nodes': {}})
@@ -480,9 +488,19 @@ def main() -> int:
         state['checkedAt'] = now_iso
         atomic(STATE_FILE, json.dumps(state, indent=2) + '\n', 0o600)
 
+        history_ok = True
+        try:
+            cf_stability.record(DIR, observed, primaries + ipv4_backups, statuses, failures,
+                                results + backup_results, tripped)
+        except (OSError, cf_stability.sqlite3.Error):
+            history_ok = False
+            print('Cannot persist watchdog history', file=sys.stderr)
+
         report = {
             'schema': 1,
             'ok': True,
+            'historyOK': history_ok,
+            'peak': cf_stability.peak(observed),
             'sourceGeneratedAt': source_gen,
             'checkedAt': now_iso,
             'tripped': tripped,
@@ -498,6 +516,8 @@ def main() -> int:
 
         summary = {
             'ok': True,
+            'historyOK': history_ok,
+            'peak': cf_stability.peak(observed),
             'checkedAt': now_iso,
             'tripped': tripped,
             'recovered': recovered,

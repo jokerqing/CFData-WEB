@@ -8,11 +8,11 @@
 | 测速端 | `cfdata-export-haproxy` | SSH 强制命令读取清单和地区标签，最多输出 20 个节点 |
 | 测速端 | `cfdata-push.path` 和同名服务 | 文件更新时通过独立 SSH 密钥通知代理端立即拉取，可选 |
 | 代理端 | `cf-haproxy-update` | 开机约 30 秒后启动，每 15 分钟拉取一次。验证证据、渲染、校验并按需重载 |
-| 代理端 | `cf-haproxy-watchdog` | 开机约 3 分钟后启动，每 5 分钟探测，通过本机管理套接字切换节点 |
+| 代理端 | `cf-haproxy-watchdog` | 北京时间高峰每 2 分钟探测，平峰每 5 分钟探测，通过本机管理套接字切换节点 |
 
 ## 上线前
 
-使用 Linux、systemd、Python 3.10+、OpenSSH。代理端还需 curl、CA 证书及带 OpenSSL 和 Prometheus 导出功能的 HAProxy 3.0。下列安装命令在各自主机的本目录以管理员身份执行。先备份已有脚本、单元和覆盖文件、环境文件、SSH 限制规则、HAProxy 配置及模板，记录当前启用的定时器。升级时先停用旧触发器，避免新旧配置混用。
+使用 Linux、systemd、Python 3.10+（含 sqlite3）、OpenSSH。代理端还需 curl、CA 证书及带 OpenSSL 和 Prometheus 导出功能的 HAProxy 3.0。下列安装命令在各自主机的本目录以管理员身份执行。先备份已有脚本、单元和覆盖文件、环境文件、SSH 限制规则、HAProxy 配置及模板，记录当前启用的定时器。升级时先停用旧触发器，避免新旧配置混用。
 
 所有例子使用文档地址或回环地址。保留了程序依赖的公共下载地址和 Cloudflare 公共 IPv4 网段表。上线前核对网段表。不要提交部署环境文件、SSH 密钥、主机指纹、用户节点、订阅、清单或运行报告。
 
@@ -33,6 +33,7 @@ install -Dm755 cfdata-export-haproxy /usr/local/libexec/cfdata-export-haproxy
 
 ```sh
 install -d -m 700 /etc/cf-haproxy /var/lib/cf-haproxy
+install -m 644 cf_stability.py /usr/local/sbin/
 install -m 755 cf-haproxy-update cf-haproxy-watchdog /usr/local/sbin/
 install -m 644 systemd/cf-haproxy-*.service systemd/cf-haproxy-*.timer /etc/systemd/system/
 install -Dm644 systemd/cf-haproxy-update.service.d/override.conf /etc/systemd/system/cf-haproxy-update.service.d/override.conf
@@ -76,9 +77,40 @@ systemctl enable --now cfdata-push.path
 
 主层优先考虑平均握手不超过 800 ms 的节点，全部超限时回退到已通过清单验证的集合。通常按最高分的 65% 和每个 /24 一台选出最多四台。候选至少三台而主层仅一台时，尝试补一台不同 /24、最低轮至少 60 Mbps、平均握手不超过 800 ms、得分至少为最高分 50% 的节点。否则保留原门槛内的第二台。不同 /24 仍可能共享出口。
 
-看门狗用 Cloudflare 的 6 MB 下载独立抽查。纯传输速度扣除首字节等待，表观速度包含等待。正常判定要求 HTTP 200、至少 3 MB、首字节不超过 3.5 秒、纯传输至少 20 Mbps。失败后等待两秒复测，停用时会**断开该节点现有会话**。最后一个主节点会先与备机比较。常规恢复需连续两次达到 32 Mbps，全部降速时另有保底选择。仓库版在清单换代时保留同名同端点的停用记录，并跳过非本程序停用的备机和已下线备机。
+看门狗用 Cloudflare 的 4 MB 或 6 MB 下载独立抽查。纯传输速度扣除首字节等待，表观速度包含等待。正常判定要求 HTTP 200、至少 3 MB、首字节不超过 3.5 秒、纯传输至少 20 Mbps。失败后等待两秒复测，停用时会**断开该节点现有会话**。最后一个主节点会先与备机比较。常规恢复需连续两次达到 32 Mbps，全部降速时另有保底选择。仓库版在清单换代时保留同名同端点的停用记录，并跳过非本程序停用的备机和已下线备机。
 
 对照同一时段的 `status.json`、`watchdog.json`、`watchdog-state.json` 和客户端吞吐。记录实际选中节点、初测与复测、首字节、主备切换及客户端速率分布。报告只保留最近一次，需在本地按时采样。Google 代理下载、看门狗直连抽查和客户端实际吞吐的路径与计时口径不同。
+
+## 晚高峰策略
+
+以下计划使用北京时间。既有部署在 CFData 的定时任务设置中只更新 `times`，保存后重新打开确认。此示例不改变程序默认值，也不需要替换完整的私有调度文件。
+
+```json
+{"times":["02:30","12:30","19:25","20:10","21:30"]}
+```
+
+20:10 是一次独立补测。若上一轮或其他测速仍在运行，调度器会跳过重叠任务。对照实际完成时间和 `status.json` 的清单生成时间，确认补测赶上拥堵窗口。
+
+### 近七天的稳定性
+
+看门狗在本机 `/var/lib/cf-haproxy/stability.sqlite3` 中按 IPv4 与端口保存观测，创建权限 0600，每轮写入清理超过七天的记录。只对实际探测过的端点记录速度，优先采用复测值。只做健康检查的备机也能积累健康状态。未探测的人工停用节点不计入失败。
+
+更新器按清单生成时间选择高峰或平峰样本。高峰为 19:00 至 23:00，含起点、不含终点。历史系数只降低分数，同时影响候选排序、主备选取和权重。原始分和调整后的分数均须满足对应的比例要求。每份清单首次计算后固定系数，避免每次拉取时因新观测而重载。
+
+| 信号 | 扣分规则 |
+|---|---|
+| 同时段低速 | 低于 20 Mbps 的轮次除以测速轮次加 5，乘 14% |
+| 健康异常 | DOWN 或十分钟内相邻采样间失败计数上升的轮次除以观测数加 5，乘 10% |
+| 看门狗停用 | 停用次数乘 10，再除以观测数加 10，比值最高为 1，乘 8% |
+| 高峰衰减 | 高峰和平峰各有至少 5 个速度样本时，用高峰中位数相对平峰的下降比例乘 8%，仅在高峰扣分 |
+
+总扣分上限 30%。新端点从系数 1 开始。历史数据库不可用时使用当前测量值，并在状态中标记 `historyOK=false`。检查更新器的 `historyRated` 了解有该时段观测的入选节点数量，`selected[].stability` 包含样本、扣分依据和系数。不要把数据库、状态文件或真实清单提交到仓库。
+
+### 定时器与流量
+
+19:00–23:00 每两分钟探测一次，每次请求 4 MB。其他时间每五分钟一次，每次请求 6 MB。两种模式共用 3 MB 的正常判定下限。定时器有最多五秒随机延迟，同一服务运行中不会并发启动另一轮。按四个主节点且不发生复测估算，高峰四小时共请求约 1.92 GB，比原五分钟一次、每次 6 MB 多约 768 MB，实际流量还取决于复测及备机探测。
+
+升级时先将 `cf_stability.py` 与两个脚本一起安装，确认 `update.env` 与覆盖文件存在。重新加载 systemd 后执行 `systemctl restart cf-haproxy-watchdog.timer`，再用 `systemctl list-timers 'cf-haproxy-*'` 和 `systemctl show cf-haproxy-watchdog.timer -p TimersCalendar` 核对。回滚时同时恢复原时间列表、定时器和脚本，保留历史库备查。
 
 ## 离线验证与回滚
 

@@ -1,10 +1,11 @@
 [Unit]
-Description=Run HAProxy throughput watchdog every 5 minutes
+Description=Check HAProxy throughput every 2 minutes at peak and every 5 minutes otherwise
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec=5min
-RandomizedDelaySec=15s
+OnCalendar=*-*-* 19..22:00/2:00 Asia/Shanghai
+OnCalendar=*-*-* 00..18,23:00/5:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=5s
 Persistent=false
 
 [Install]
