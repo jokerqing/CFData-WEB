@@ -53,7 +53,7 @@ systemctl show cf-haproxy-update.service -p Result
 haproxy -c -f /etc/haproxy/haproxy.cfg
 ```
 
-检查 `/var/lib/cf-haproxy/status.json` 的 `ok`、`healthyCount` 和 `sourceGeneratedAt`，确认实际客户端连通、出口和 SNI。确认允许看门狗中断慢节点会话后，再执行 `systemctl enable --now cf-haproxy-update.timer cf-haproxy-watchdog.timer`。
+检查 `/var/lib/cf-haproxy/status.json` 的 `ok`、`healthyCount` 和 `sourceGeneratedAt`，确认实际客户端连通、出口和 SNI。核对节点和监听配置后，执行 `systemctl enable --now cf-haproxy-update.timer cf-haproxy-watchdog.timer`。
 
 ## 可选的即时通知
 
@@ -77,9 +77,25 @@ systemctl enable --now cfdata-push.path
 
 主层优先考虑平均握手不超过 800 ms 的节点，全部超限时回退到已通过清单验证的集合。通常按最高分的 65% 和每个 /24 一台选出最多四台。候选至少三台而主层仅一台时，尝试补一台不同 /24、最低轮至少 60 Mbps、平均握手不超过 800 ms、得分至少为最高分 50% 的节点。否则保留原门槛内的第二台。不同 /24 仍可能共享出口。
 
-看门狗用 Cloudflare 的 4 MB 或 6 MB 下载独立抽查。纯传输速度扣除首字节等待，表观速度包含等待。正常判定要求 HTTP 200、至少 3 MB、首字节不超过 3.5 秒、纯传输至少 20 Mbps。失败后等待两秒复测，停用时会**断开该节点现有会话**。最后一个主节点会先与备机比较。常规恢复需连续两次达到 32 Mbps，全部降速时另有保底选择。仓库版在清单换代时保留同名同端点的停用记录，并跳过非本程序停用的备机和已下线备机。
+看门狗用 Cloudflare 的 4 MB 或 6 MB 下载独立抽查。纯传输速度扣除首字节等待，表观速度包含等待。正常判定要求 HTTP 200、至少 3 MB、首字节不超过 3.5 秒、纯传输至少 20 Mbps。主节点未达标时等待两秒复测，停用后现有会话可继续传输。最后一个主节点会先与备机比较。常规恢复需连续两次达到 32 Mbps，全部降速时另有保底选择。仓库版在清单换代时保留同名同端点的停用记录，并跳过非本程序停用的备机和已下线备机。
 
 对照同一时段的 `status.json`、`watchdog.json`、`watchdog-state.json` 和客户端吞吐。记录实际选中节点、初测与复测、首字节、主备切换及客户端速率分布。报告只保留最近一次，需在本地按时采样。Google 代理下载、看门狗直连抽查和客户端实际吞吐的路径与计时口径不同。
+
+### 备机切换与长连接
+
+保持模板默认的单活备机顺序。最后一个主节点需要让位时，首次启用备机无需等待。已经由备机承载流量时，普通换机须同时满足以下条件。
+
+- 当前备机已驻留至少 360 秒。
+- 同一候选连续两轮达到当前备机速度的 130% 或以上。驻留期间可积累胜出记录。
+- 候选仍可用。连续性按端点判断，换候选、优势消失或样本间隔过长时重新计数。
+
+当前备机不可用或低于 10 Mbps 时，有更好的可用替代就绕过防抖。恢复本程序停用的备机后先查运行状态，目标未达 `UP` 时保留旧路径。外部健康检查和更新器重载也可能改变活动节点。
+
+看门狗使用 `MAINT` 停止分配新连接，保留已有会话。即使紧急切换也不批量关闭连接。旧流仍经过原端点，可能因链路故障、对端断开或超时结束。不要在自定义配置中启用会在切换时批量断开会话的策略。启用前核对 HAProxy 实际行为。
+
+查看 `watchdog.json` 或服务日志的 `sessionPolicy`、`backupDecision`。其中 `previous`、`candidate` 和 `active` 分别表示原备机、最快候选和事后按配置顺序得到的活动备机，`wins` 和 `dwellSec` 记录连续胜出次数与驻留秒数。按 `reason` 区分防抖等待、正常换机和紧急绕过。结合 HAProxy 日志、连接数及客户端证据判断是否中断，切换时的活跃会话数不能直接当作断线数。
+
+在装有 HAProxy 的 Linux 上运行 `python3 -B -m unittest test_live_handoff -v`。测试启动私有实例，用模拟探测速率触发主备切换，使用真实 TCP 长连接持续验证原有会话。机器未安装 HAProxy 时此项跳过。
 
 ## 晚高峰策略
 

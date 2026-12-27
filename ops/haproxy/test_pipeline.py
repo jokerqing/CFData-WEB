@@ -147,7 +147,7 @@ class Pipeline(unittest.TestCase):
         commands = self.simulate({"cf01": "UP", "cfbk01": "UP"},
                                  {"192.0.2.1": 10, "198.51.100.1": 40})
         self.assertIn("set server cloudflare_nodes/cf01 state maint", commands)
-        self.assertIn("shutdown sessions server cloudflare_nodes/cf01", commands)
+        self.assertFalse(any(cmd.startswith("shutdown sessions") for cmd in commands))
         args = ({"cf01": "MAINT", "cfbk01": "UP"}, {"192.0.2.1": 35, "198.51.100.1": 40})
         self.assertEqual(self.simulate(*args, generation=2), [])
         self.assertIn("set server cloudflare_nodes/cf01 state ready", self.simulate(*args, generation=2))
