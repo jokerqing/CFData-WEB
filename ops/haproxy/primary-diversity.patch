@@ -1,0 +1,34 @@
+--- a/cf-haproxy-update
++++ b/cf-haproxy-update
+@@ -149,12 +149,25 @@ def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=PRIMARY_MAX_WS_MS):
+     pool = eligible if eligible else list(nodes)
+     top_score = max(node_score(n) for n in pool)
+     cutoff = top_score * ratio
+-    primary = list(pool[:min_count])
+-    for n in pool[min_count:max_count]:
+-        if node_score(n) >= cutoff:
+-            primary.append(n)
+-        else:
+-            break
++    # Diversify eligible primaries. Keep one fast alternate if the normal tier collapses to one /24.
++    def net(n):
++        return n['endpoint'].rsplit('.', 1)[0]
++    primary = []
++    used = set()
++    for n in pool:
++        if len(primary) >= max_count: break
++        if net(n) in used: continue
++        if len(primary) >= min_count and node_score(n) < cutoff: continue
++        primary.append(n)
++        used.add(net(n))
++    if len(primary) == 1 and max_count >= 2 and len(nodes) >= 3:
++        alt = next((n for n in nodes if net(n) not in used
++                    and float(n['minimumMbps']) >= 60
++                    and float(n['wsAverageMilliseconds']) <= max_ws_ms
++                    and node_score(n) >= top_score * 0.50), None)
++        if alt is None:
++            alt = next((n for n in pool if n not in primary and node_score(n) >= cutoff), None)
++        if alt is not None: primary.append(alt)
+     primary_eps = {n['endpoint'] for n in primary}
+     backups = [n for n in nodes if n['endpoint'] not in primary_eps]
+     return primary, backups
