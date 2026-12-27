@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+import ipaddress, json, sys, time
+from pathlib import Path
+
+APAC_COUNTRIES = {'HK', 'SG', 'JP', 'KR', 'TW', 'MO', 'MY', 'TH', 'VN', 'PH', 'ID', 'AU', 'NZ', 'IN'}
+APAC_DCS = {'HKG', 'SIN', 'NRT', 'KIX', 'FUK', 'OKA', 'ICN', 'TPE', 'KHH', 'MFM', 'KUL', 'BKK', 'SGN', 'HAN', 'MNL', 'CGK', 'SYD', 'MEL', 'PER', 'AKL'}
+US_COUNTRIES = {'US', 'CA', 'MX'}
+US_DCS = {'LAX', 'SJC', 'SEA', 'OAK', 'PDX', 'LAS', 'PHX', 'DEN', 'SLC', 'SMF', 'SAN', 'IAD', 'EWR', 'ORD', 'DFW', 'MIA', 'ATL', 'BOS', 'IAH', 'YVR', 'YYZ', 'YUL'}
+
+CF_OFFICIAL_V4 = [
+    ipaddress.ip_network(c) for c in (
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+        '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+        '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    )
+]
+
+def is_cf_official(ep):
+    try:
+        ip = ipaddress.ip_address(ep.split(':')[0])
+        return any(ip in net for net in CF_OFFICIAL_V4)
+    except Exception:
+        return False
+
+def classify_region(dc, country):
+    if country in APAC_COUNTRIES or dc in APAC_DCS:
+        return 'apac'
+    if country in US_COUNTRIES or dc in US_DCS:
+        return 'us'
+    return 'other'
+
+def load_region_tags(path):
+    tags = {}
+    if not path.exists():
+        return tags
+    text = path.read_text(encoding='utf-8', errors='ignore').lstrip('\ufeff')
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or '#' not in line:
+            continue
+        ep, tag = line.split('#', 1)
+        ep = ep.strip()
+        tag = tag.strip()
+        if '-' in tag:
+            dc, country = tag.split('-', 1)
+        else:
+            dc, country = tag, ''
+        dc = dc.strip().upper()
+        country = country.strip().upper()
+        tags[ep] = (dc, country, classify_region(dc, country))
+    return tags
+
+def export(runtime):
+    path = runtime / 'cfdata-proxy-quality.json'
+    with path.open('rb') as f:
+        data = f.read(500001)
+    if not 1 <= len(data) <= 500000:
+        raise ValueError('invalid export size')
+    value = json.loads(data)
+    if value.get('schema') != 3 or not time.time() - 57600 <= float(value['generatedAt']) <= time.time() + 60:
+        raise ValueError('invalid or stale CFData measurements')
+    tags = load_region_tags(runtime / 'scheduled-nsb-results.txt')
+    enriched = []
+    for node in value.get('nodes', []):
+        ep = node.get('endpoint', '')
+        if ep in tags:
+            dc, country, rgroup = tags[ep]
+        else:
+            dc, country, rgroup = '', '', 'other'
+        node['dc'] = dc
+        node['country'] = country
+        node['regionGroup'] = rgroup
+        enriched.append(node)
+
+    revproxy = [n for n in enriched if not is_cf_official(n.get('endpoint', ''))]
+    official = [n for n in enriched if is_cf_official(n.get('endpoint', ''))]
+    pool = list(revproxy)
+    if len(pool) < 6 and official:
+        official.sort(key=lambda n: (-float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
+        pool.extend(official[:6 - len(pool)])
+
+    pool.sort(key=lambda n: (-float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
+    apac = [n for n in pool if n['regionGroup'] == 'apac'][:10]
+    us = [n for n in pool if n['regionGroup'] == 'us'][:10]
+    picked_eps = {n['endpoint'] for n in apac + us}
+    selected = apac + us
+    if len(selected) < 20:
+        for n in pool:
+            if n['endpoint'] not in picked_eps:
+                selected.append(n)
+                picked_eps.add(n['endpoint'])
+                if len(selected) >= 20:
+                    break
+    value['nodes'] = selected[:20]
+
+    out = json.dumps(value, separators=(',', ':')).encode('utf-8')
+    if len(out) > 40000:
+        raise ValueError('enriched export exceeds size limit')
+    return out
+
+
+if __name__ == '__main__':
+    try:
+        sys.stdout.buffer.write(export(Path('/opt/cfdata/runtime')) + b'\n')
+    except Exception:
+        print('CFData proxy export unavailable', file=sys.stderr)
+        sys.exit(1)

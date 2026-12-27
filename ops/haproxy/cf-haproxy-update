@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Consume authoritative CFData Google proxy measurements; never download probes."""
+import datetime, fcntl, ipaddress, json, math, os, re, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+DIR = Path('/var/lib/cf-haproxy')
+CONFIG = Path('/etc/haproxy/haproxy.cfg')
+TEMPLATE = Path('/etc/haproxy/haproxy.cfg.template')
+MARKER_ALL = '    # MANAGED_CLOUDFLARE_SERVERS'
+MARKER_APAC = '    # MANAGED_CLOUDFLARE_APAC_SERVERS'
+MAX_AGE = 57600
+MIN_NODES = 3
+MAX_PER_SLASH24 = 2
+MIN_MBPS = 4 * 8 * 1024 * 1024 / 1e6
+MAX_WS_LATENCY_MS = 1200
+PRIMARY_MAX_WS_MS = 800
+BYTES_PER_ROUND = 50_000_000
+URL = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'
+
+
+def expected_source_ip():
+    return str(ipaddress.IPv4Address(os.environ['CFDATA_SOURCE_IP']))
+
+
+def node_score(n):
+    return float(n['minimumMbps']) / (max(100.0, float(n.get('wsAverageMilliseconds', 500.0))) ** 0.35)
+
+
+def endpoint(value):
+    host, port = value.split(':')
+    address = ipaddress.ip_address(host)
+    if address.version != 4 or not address.is_global or not 1 <= int(port) <= 65535:
+        raise ValueError('invalid public endpoint')
+    return str(address) + ':' + str(int(port))
+
+
+def cap_slash24(items, limit, min_fill=0):
+    picked, skipped, counts = [], [], {}
+    for n in items:
+        subnet = str(ipaddress.ip_network(n['endpoint'].split(':')[0] + '/24', strict=False))
+        if counts.get(subnet, 0) < MAX_PER_SLASH24:
+            picked.append(n)
+            counts[subnet] = counts.get(subnet, 0) + 1
+            if len(picked) >= limit:
+                break
+        else:
+            skipped.append(n)
+    if min_fill and len(picked) < min_fill:
+        for n in skipped:
+            picked.append(n)
+            if len(picked) >= min_fill:
+                break
+    return picked
+
+
+def validate_source(payload, now=None):
+    now = time.time() if now is None else now
+    if payload.get('schema') != 3 or payload.get('producer') != 'CFData-WEB' or payload.get('sourceIP') != expected_source_ip():
+        raise ValueError('unrecognized CFData measurement source')
+    if payload.get('speedURL') != URL or payload.get('bytesPerRound') != BYTES_PER_ROUND or payload.get('rounds') != 3:
+        raise ValueError('measurement parameters mismatch')
+    minimum = float(payload.get('thresholdMbps', 0))
+    if not math.isfinite(minimum) or minimum < MIN_MBPS:
+        raise ValueError('source threshold below 4 MiB/s')
+    ws_limit = float(payload.get('wsMaxLatencyMs', 0))
+    if not 0 < ws_limit <= MAX_WS_LATENCY_MS:
+        raise ValueError('source WS latency threshold mismatch')
+    generated = float(payload['generatedAt'])
+    if not now - MAX_AGE <= generated <= now + 60:
+        raise ValueError('source stale or future-dated')
+    nodes = payload.get('nodes')
+    if not isinstance(nodes, list) or not MIN_NODES <= len(nodes) <= 32:
+        raise ValueError('at least three qualified measurements required')
+    seen, seen_ips = set(), set()
+    for node in nodes:
+        e = endpoint(node['endpoint'])
+        if e in seen:
+            raise ValueError('duplicate endpoint')
+        if e.split(':')[0] in seen_ips:
+            raise ValueError('duplicate node IP')
+        seen.add(e)
+        seen_ips.add(e.split(':')[0])
+        checked = float(node['checkedAt'])
+        if not generated - 3600 <= checked <= generated + 1:
+            raise ValueError('old measurement evidence')
+        if node.get('wsAttempts') != 3 or not 0 < float(node.get('wsAverageMilliseconds', 0)) <= ws_limit:
+            raise ValueError('WS average latency evidence mismatch')
+        rows = node.get('rows', [])
+        if len(rows) != 3:
+            raise ValueError('incomplete rounds')
+        speeds = []
+        for row in rows:
+            seconds = float(row['seconds'])
+            speed = float(row['mbps'])
+            if row['status'] != 206 or row['bytes'] != BYTES_PER_ROUND or not 0 < seconds <= 15.5 or not math.isfinite(speed) or speed < minimum:
+                raise ValueError('failed Google download round')
+            if not math.isclose(speed, BYTES_PER_ROUND * 8 / 1e6 / seconds, rel_tol=1e-6):
+                raise ValueError('throughput evidence mismatch')
+            speeds.append(speed)
+        if not math.isclose(float(node['minimumMbps']), min(speeds), rel_tol=1e-6):
+            raise ValueError('minimum speed mismatch')
+
+    ordered = sorted(nodes, key=lambda n: (-node_score(n), -n['minimumMbps'], n['endpoint']))
+    limit = int(os.environ.get('CF_HAPROXY_MAX_NODES', '10'))
+    if not MIN_NODES <= limit <= 32:
+        raise ValueError('invalid CF_HAPROXY_MAX_NODES')
+    all_nodes = cap_slash24(ordered, limit, min_fill=MIN_NODES)
+    apac_nodes = cap_slash24([n for n in ordered if n.get('regionGroup') == 'apac'], limit)
+    return all_nodes, apac_nodes
+
+
+def atomic(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def compute_weight(mbps, top_mbps):
+    if top_mbps <= 0:
+        return 100
+    return max(20, min(100, int(round(100.0 * float(mbps) / top_mbps))))
+
+
+def format_servers(prefix, nodes, backup=False):
+    if not nodes:
+        return []
+    top_score = max((node_score(n) for n in nodes), default=0.0)
+    bk = ' backup' if backup else ''
+    return [
+        f"    server {prefix}{i+1:02d} {endpoint(n['endpoint'])} check{bk} weight {compute_weight(node_score(n), top_score)}"
+        for i, n in enumerate(nodes)
+    ]
+
+
+def render_section(template, marker, entries):
+    if template.count(marker) != 1:
+        raise ValueError(f'managed template marker missing: {marker}')
+    if not entries:
+        return template
+    return template.replace(marker, marker + '\n' + '\n'.join(entries), 1)
+
+
+def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=PRIMARY_MAX_WS_MS):
+    if not nodes:
+        return [], []
+    eligible = [n for n in nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= max_ws_ms]
+    pool = eligible if eligible else list(nodes)
+    top_score = max(node_score(n) for n in pool)
+    cutoff = top_score * ratio
+    # Diversify eligible primaries. Keep one fast alternate if the normal tier collapses to one /24.
+    def net(n):
+        return n['endpoint'].rsplit('.', 1)[0]
+    primary = []
+    used = set()
+    for n in pool:
+        if len(primary) >= max_count: break
+        if net(n) in used: continue
+        if len(primary) >= min_count and node_score(n) < cutoff: continue
+        primary.append(n)
+        used.add(net(n))
+    if len(primary) == 1 and max_count >= 2 and len(nodes) >= 3:
+        alt = next((n for n in nodes if net(n) not in used
+                    and float(n['minimumMbps']) >= 60
+                    and float(n['wsAverageMilliseconds']) <= max_ws_ms
+                    and node_score(n) >= top_score * 0.50), None)
+        if alt is None:
+            alt = next((n for n in pool if n not in primary and node_score(n) >= cutoff), None)
+        if alt is not None: primary.append(alt)
+    primary_eps = {n['endpoint'] for n in primary}
+    backups = [n for n in nodes if n['endpoint'] not in primary_eps]
+    return primary, backups
+
+
+def build(template, all_nodes, apac_nodes):
+    template = re.sub(r'(?m)^\s*server cf(?:apac(?:bk)?|us(?:bk)?|direct(?:bk)?|bk)?\d+\s+.*\n?', '', template)
+    cf_primary, cf_backup = select_primary_tier(all_nodes, 1, 4, 0.65, PRIMARY_MAX_WS_MS)
+    all_entries = format_servers('cf', cf_primary) + format_servers('cfbk', cf_backup, backup=True)
+    template = render_section(template, MARKER_ALL, all_entries)
+    return template
+
+
+def apply(content):
+    if CONFIG.read_text() == content:
+        return False
+    fd, name = tempfile.mkstemp(prefix='.haproxy-cfdata.', dir=CONFIG.parent)
+    rollback = CONFIG.with_suffix('.cfg.quality-rollback')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(name, 0o640)
+        check = subprocess.run(['haproxy', '-c', '-f', name], capture_output=True, text=True, timeout=15)
+        if check.returncode:
+            raise RuntimeError('HAProxy candidate validation failed: ' + check.stderr.strip())
+        shutil.copy2(CONFIG, rollback)
+        os.replace(name, CONFIG)
+        try:
+            subprocess.run(['systemctl', 'reload', 'haproxy'], check=True, capture_output=True, timeout=30)
+        except Exception:
+            atomic(CONFIG, rollback.read_text(), 0o640)
+            subprocess.run(['systemctl', 'reload', 'haproxy'], capture_output=True, timeout=30)
+            raise
+        return True
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def fetch_source():
+    target = os.environ['CFDATA_SSH_TARGET']
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*', target):
+        raise ValueError('expected user@host for CFDATA_SSH_TARGET')
+    args = [
+        'ssh', '-T', '-i', '/etc/cf-haproxy/source_ed25519',
+        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=/etc/cf-haproxy/source_known_hosts',
+        '-o', 'ConnectTimeout=5', '-o', 'LogLevel=ERROR',
+        target, 'cfdata-export'
+    ]
+    p = subprocess.run(args, capture_output=True, text=True, timeout=12)
+    if p.returncode:
+        raise RuntimeError('CFData qualified export unavailable')
+    if len(p.stdout.strip().encode('utf-8')) > 40000:
+        raise ValueError('source response too large')
+    value = json.loads(p.stdout)
+    return value
+
+
+def main():
+    DIR.mkdir(parents=True, exist_ok=True)
+    with Path('/run/lock/cf-haproxy-update.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        try:
+            source = fetch_source()
+            all_nodes, apac_nodes = validate_source(source)
+            changed = apply(build(TEMPLATE.read_text(), all_nodes, apac_nodes))
+            atomic(DIR / 'source.json', json.dumps(source, indent=2) + '\n')
+            status = {
+                'schema': 3,
+                'ok': True,
+                'degraded': False,
+                'sourceOK': True,
+                'producer': 'CFData-WEB',
+                'measurementSourceIP': source['sourceIP'],
+                'speedURL': URL,
+                'sourceGeneratedAt': source['generatedAt'],
+                'healthyCount': len(all_nodes),
+                'apacCount': len(apac_nodes),
+                'changed': changed,
+                'probes': [],
+                'selected': all_nodes,
+            }
+        except Exception as e:
+            status = {
+                'schema': 3,
+                'ok': False,
+                'degraded': True,
+                'sourceOK': False,
+                'error': str(e),
+                'previousConfigPreserved': True,
+                'probes': [],
+            }
+        status['checkedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
+        summary = {k: status[k] for k in (
+            'ok', 'changed', 'healthyCount', 'apacCount', 'sourceGeneratedAt', 'checkedAt'
+        ) if k in status}
+        print(json.dumps(summary), flush=True)
+        return 0 if status['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

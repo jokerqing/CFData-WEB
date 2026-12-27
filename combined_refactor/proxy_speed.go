@@ -249,7 +249,11 @@ func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.T
 	if len(proofs) < minimumNodes {
 		return fmt.Errorf("真实代理测速合格节点少于最低发布数量 %d 个，保留上次发布结果", minimumNodes)
 	}
-	data, err := json.MarshalIndent(map[string]any{"schema": 3, "producer": "CFData-WEB", "sourceIP": "192.168.88.19", "generatedAt": time.Now().Unix(), "speedURL": cfg.speedURL, "thresholdMbps": requiredMbps, "wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS, "bytesPerRound": proxySpeedBytes, "rounds": proxySpeedRounds, "nodes": proofs}, "", "  ")
+	sourceIP := strings.TrimSpace(os.Getenv("CFDATA_SOURCE_IP"))
+	if sourceIP != "" && net.ParseIP(sourceIP).To4() == nil {
+		return errors.New("CFDATA_SOURCE_IP must be an IPv4 address")
+	}
+	data, err := json.MarshalIndent(map[string]any{"schema": 3, "producer": "CFData-WEB", "sourceIP": sourceIP, "generatedAt": time.Now().Unix(), "speedURL": cfg.speedURL, "thresholdMbps": requiredMbps, "wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS, "bytesPerRound": proxySpeedBytes, "rounds": proxySpeedRounds, "nodes": proofs}, "", "  ")
 	if err != nil {
 		return err
 	}

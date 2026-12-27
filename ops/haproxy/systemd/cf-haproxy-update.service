@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh HAProxy Cloudflare node pool
+After=network-online.target haproxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cf-haproxy-update
+UMask=0077
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

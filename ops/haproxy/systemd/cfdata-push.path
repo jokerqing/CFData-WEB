@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch CFData proxy quality measurements for immediate HAProxy refresh
+
+[Path]
+PathChanged=/opt/cfdata/runtime/cfdata-proxy-quality.json
+
+[Install]
+WantedBy=multi-user.target

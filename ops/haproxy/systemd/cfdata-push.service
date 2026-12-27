@@ -1,0 +1,10 @@
+[Unit]
+Description=Trigger HAProxy refresh after CFData publishes measurements
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/cf-haproxy/push.env
+ExecStart=/usr/bin/ssh -T -i /etc/cf-haproxy/push_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/cf-haproxy/push_known_hosts -o ConnectTimeout=5 -- ${HAPROXY_SSH_TARGET} true
+TimeoutStartSec=30s

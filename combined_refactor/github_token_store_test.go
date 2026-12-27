@@ -11,7 +11,7 @@ import (
 func TestGitHubTokenStoreRoundTripAndPermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cfdata-github-tokens.json")
 	store := githubTokenStoreFile{
-		Tokens: map[string]string{"jokerqing/cfdata-web": "secret-token"},
+		Tokens: map[string]string{"example/cfdata-web": "secret-token"},
 	}
 	if err := writeGitHubTokenStoreAt(path, store); err != nil {
 		t.Fatal(err)
@@ -20,7 +20,7 @@ func TestGitHubTokenStoreRoundTripAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Version != githubTokenStoreVersion || loaded.Tokens["jokerqing/cfdata-web"] != "secret-token" {
+	if loaded.Version != githubTokenStoreVersion || loaded.Tokens["example/cfdata-web"] != "secret-token" {
 		t.Fatalf("unexpected token store: %#v", loaded)
 	}
 	if runtime.GOOS != "windows" {
@@ -35,11 +35,11 @@ func TestGitHubTokenStoreRoundTripAndPermissions(t *testing.T) {
 }
 
 func TestNormalizeGitHubRepoKey(t *testing.T) {
-	key, err := normalizeGitHubRepoKey(" JokerQing ", " CFData-WEB ")
+	key, err := normalizeGitHubRepoKey(" Example ", " CFData-WEB ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key != "jokerqing/cfdata-web" {
+	if key != "example/cfdata-web" {
 		t.Fatalf("unexpected repository key: %q", key)
 	}
 	if _, err := normalizeGitHubRepoKey("bad/owner", "repo"); err == nil {

@@ -1,35 +1,9 @@
-"""Exercise the distributed patch with an isolated, pre-patch selector."""
+"""Load the actual updater without contacting either host."""
 import runpy
-import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
-PATCH = Path(__file__).resolve().with_name("primary-diversity.patch")
-BASELINE = """PRIMARY_MAX_WS_MS = 800
-
-
-def node_score(n):
-    return float(n['minimumMbps']) / (max(100.0, float(n.get('wsAverageMilliseconds', 500.0))) ** 0.35)
-
-
-def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=PRIMARY_MAX_WS_MS):
-    if not nodes:
-        return [], []
-    eligible = [n for n in nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= max_ws_ms]
-    pool = eligible if eligible else list(nodes)
-    top_score = max(node_score(n) for n in pool)
-    cutoff = top_score * ratio
-    primary = list(pool[:min_count])
-    for n in pool[min_count:max_count]:
-        if node_score(n) >= cutoff:
-            primary.append(n)
-        else:
-            break
-    primary_eps = {n['endpoint'] for n in primary}
-    backups = [n for n in nodes if n['endpoint'] not in primary_eps]
-    return primary, backups
-"""
+UPDATE = runpy.run_path(str(Path(__file__).with_name("cf-haproxy-update")))
 
 
 def candidate(octets, speed, latency=500):
@@ -38,16 +12,7 @@ def candidate(octets, speed, latency=500):
 
 
 class SelectionTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "cf-haproxy-update"
-            source.write_bytes(BASELINE.encode())
-            cmd = ["git", "-c", "core.autocrlf=false", "apply", str(PATCH)]
-            subprocess.run(cmd, cwd=tmp, check=True)
-            cls.select = staticmethod(runpy.run_path(str(source))["select_primary_tier"])
-            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--reverse", str(PATCH)], cwd=tmp, check=True)
-            assert source.read_bytes() == BASELINE.encode()
+    select = staticmethod(UPDATE["select_primary_tier"])
 
     def setUp(self):
         self.a = candidate("192.0.2.1", 120)

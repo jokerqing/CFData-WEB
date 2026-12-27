@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Lightweight runtime throughput watchdog for HAProxy cloudflare_nodes primaries and backups."""
+import csv
+import datetime
+import fcntl
+import io
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DIR = Path('/var/lib/cf-haproxy')
+CONFIG = Path('/etc/haproxy/haproxy.cfg')
+STATUS_FILE = DIR / 'status.json'
+STATE_FILE = DIR / 'watchdog-state.json'
+REPORT_FILE = DIR / 'watchdog.json'
+LOCK_FILE = Path('/run/lock/cf-haproxy-watchdog.lock')
+ADMIN_SOCK = '/run/haproxy/admin.sock'
+BACKEND = 'cloudflare_nodes'
+
+PROBE_BYTES = 6_000_000
+MIN_BYTES = 3_000_000
+USABLE_MIN_BYTES = 1_500_000
+MAX_TTFB_SEC = 3.5
+TRIP_MIN_SPEED = 2_500_000.0      # 20 Mbps pure transfer
+RECOVER_MIN_SPEED = 4_000_000.0   # 32 Mbps pure transfer
+RECOVER_STREAK = 2
+
+
+def atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def hap_cmd(cmd: str) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(ADMIN_SOCK)
+    s.sendall((cmd.rstrip('\n') + '\n').encode('utf-8'))
+    s.shutdown(socket.SHUT_WR)
+    chunks = []
+    while True:
+        chunk = s.recv(8192)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    s.close()
+    return b''.join(chunks).decode('utf-8', errors='replace')
+
+
+def parse_backend_servers(cfg_text: str):
+    primaries = []
+    ipv4_backups = []
+    other_backups = []
+    in_backend = False
+    for raw in cfg_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if re.match(r'^(frontend|backend|listen|global|defaults|resolvers)\b', line):
+            in_backend = (line == f'backend {BACKEND}')
+            continue
+        if not in_backend or not line.startswith('server '):
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        name, ep = parts[1], parts[2]
+        is_backup = 'backup' in parts[3:]
+        if ':' not in ep:
+            if is_backup:
+                other_backups.append(name)
+            continue
+        host, port_str = ep.rsplit(':', 1)
+        try:
+            addr = ipaddress.ip_address(host)
+            port = int(port_str)
+        except ValueError:
+            if is_backup:
+                other_backups.append(name)
+            continue
+        if addr.version != 4:
+            if is_backup:
+                other_backups.append(name)
+            continue
+        info = {'name': name, 'endpoint': f'{addr}:{port}', 'ip': str(addr), 'port': port}
+        if is_backup:
+            ipv4_backups.append(info)
+        else:
+            primaries.append(info)
+    return primaries, ipv4_backups, other_backups
+
+
+def get_haproxy_statuses() -> dict[str, str]:
+    raw = hap_cmd('show stat')
+    statuses = {}
+    reader = csv.DictReader(io.StringIO(raw.lstrip('# ')))
+    for row in reader:
+        if row.get('pxname') == BACKEND and row.get('svname') not in (None, '', 'BACKEND', 'FRONTEND'):
+            statuses[row['svname']] = (row.get('status') or '').strip()
+    return statuses
+
+
+def probe_node(ip: str, port: int) -> dict:
+    url = 'https://speed.cloudflare.com/__down?bytes=' + str(PROBE_BYTES) if port == 443 else f'https://speed.cloudflare.com:{port}/__down?bytes={PROBE_BYTES}'
+    cmd = [
+        'curl', '-4',
+        '--resolve', f'speed.cloudflare.com:{port}:{ip}',
+        '-o', '/dev/null', '-sS',
+        '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total}',
+        '--connect-timeout', '3',
+        '--max-time', '8',
+        url,
+    ]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+    parts = p.stdout.strip().split()
+    code, app_bps, size_bytes, ttfb_sec, total_sec = 0, 0.0, 0, 0.0, 0.0
+    if len(parts) == 5:
+        try:
+            code = int(parts[0])
+            app_bps = float(parts[1])
+            size_bytes = int(float(parts[2]))
+            ttfb_sec = float(parts[3])
+            total_sec = float(parts[4])
+        except ValueError:
+            pass
+    if ttfb_sec > 0.0 and total_sec > ttfb_sec:
+        transfer_sec = max(0.05, total_sec - ttfb_sec)
+        pure_bps = float(size_bytes) / transfer_sec
+    else:
+        pure_bps = app_bps
+    return {
+        'rc': p.returncode,
+        'httpCode': code,
+        'pureSpeedBps': round(pure_bps, 1),
+        'pureMbps': round(pure_bps * 8.0 / 1e6, 2),
+        'apparentMbps': round(app_bps * 8.0 / 1e6, 2),
+        'sizeBytes': size_bytes,
+        'ttfbSec': round(ttfb_sec, 3),
+        'totalSec': round(total_sec, 3),
+        'err': p.stderr.strip() if p.returncode else '',
+    }
+
+
+def is_pass(probe: dict, min_speed: float) -> bool:
+    return (
+        probe is not None
+        and probe['httpCode'] == 200
+        and probe['sizeBytes'] >= MIN_BYTES
+        and 0.0 < probe['ttfbSec'] <= MAX_TTFB_SEC
+        and probe['pureSpeedBps'] >= min_speed
+    )
+
+
+def is_usable(probe: dict) -> bool:
+    return (
+        probe is not None
+        and probe['httpCode'] == 200
+        and probe['sizeBytes'] >= USABLE_MIN_BYTES
+        and 0.0 < probe['ttfbSec'] <= MAX_TTFB_SEC
+    )
+
+
+def probe_speed(entry: dict) -> float:
+    p = entry.get('retryProbe') or entry.get('probe')
+    if not p:
+        return 0.0
+    return float(p.get('pureSpeedBps') or 0.0)
+
+
+def read_json(path: Path, default: dict) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return dict(default)
+
+
+def main() -> int:
+    DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        primaries, ipv4_backups, other_backups = parse_backend_servers(CONFIG.read_text())
+        statuses = get_haproxy_statuses()
+        source_gen = read_json(STATUS_FILE, {}).get('sourceGeneratedAt', 0)
+
+        state = read_json(STATE_FILE, {'sourceGeneratedAt': source_gen, 'nodes': {}})
+        # A new manifest may leave HAProxy unchanged and servers still in MAINT.
+        # Keep ownership only for the same server name and endpoint.
+        state['sourceGeneratedAt'] = source_gen
+        previous = state.get('nodes', {})
+        state['nodes'] = {
+            n['name']: previous[n['name']] for n in primaries + ipv4_backups
+            if previous.get(n['name'], {}).get('endpoint') == n['endpoint']
+        }
+        nodes_state = state['nodes']
+
+        up_primaries = {n['name'] for n in primaries if statuses.get(n['name'], '').startswith('UP')}
+
+        results = []
+        backup_results = []
+        tripped = []
+        recovered = []
+        last_primary_candidate = None
+        active_backup_name = None
+
+        # Phase 1: Evaluate primaries (defer tripping the last UP primary until backups are checked)
+        for n in primaries:
+            name, ip, port = n['name'], n['ip'], n['port']
+            st_before = statuses.get(name, 'UNKNOWN')
+            nst = nodes_state.setdefault(name, {'endpoint': n['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0})
+            if nst.get('endpoint') != n['endpoint']:
+                nst = {'endpoint': n['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0}
+                nodes_state[name] = nst
+
+            action = 'none'
+            probe = None
+            retry_probe = None
+
+            if st_before.startswith('UP'):
+                probe = probe_node(ip, port)
+                if is_pass(probe, TRIP_MIN_SPEED):
+                    nst['tripped_by_watchdog'] = False
+                    nst['recover_passes'] = 0
+                else:
+                    time.sleep(2)
+                    retry_probe = probe_node(ip, port)
+                    if is_pass(retry_probe, TRIP_MIN_SPEED):
+                        nst['tripped_by_watchdog'] = False
+                        nst['recover_passes'] = 0
+                    else:
+                        other_up_primaries = len([x for x in up_primaries if x != name])
+                        if other_up_primaries >= 1:
+                            hap_cmd(f'set server {BACKEND}/{name} state maint')
+                            hap_cmd(f'shutdown sessions server {BACKEND}/{name}')
+                            up_primaries.discard(name)
+                            nst['tripped_by_watchdog'] = True
+                            nst['recover_passes'] = 0
+                            action = 'tripped'
+                            tripped.append(name)
+                        else:
+                            last_primary_candidate = n
+                            action = 'pending_backup_compare'
+            elif st_before.startswith('MAINT') and nst.get('tripped_by_watchdog'):
+                probe = probe_node(ip, port)
+                if is_pass(probe, RECOVER_MIN_SPEED):
+                    nst['recover_passes'] = int(nst.get('recover_passes', 0)) + 1
+                    if nst['recover_passes'] >= RECOVER_STREAK:
+                        hap_cmd(f'set server {BACKEND}/{name} state ready')
+                        up_primaries.add(name)
+                        nst['tripped_by_watchdog'] = False
+                        nst['recover_passes'] = 0
+                        action = 'recovered'
+                        recovered.append(name)
+                else:
+                    nst['recover_passes'] = 0
+
+            entry = {
+                'name': name,
+                'endpoint': n['endpoint'],
+                'statusBefore': st_before,
+                'action': action,
+                'trippedByWatchdog': bool(nst.get('tripped_by_watchdog')),
+                'recoverPasses': int(nst.get('recover_passes', 0)),
+            }
+            if probe is not None:
+                entry['probe'] = probe
+            if retry_probe is not None:
+                entry['retryProbe'] = retry_probe
+            results.append(entry)
+
+        # If a later primary recovered while an earlier last_primary_candidate was deferred, trip the deferred one now
+        if last_primary_candidate is not None and len(up_primaries) >= 2:
+            lname = last_primary_candidate['name']
+            hap_cmd(f'set server {BACKEND}/{lname} state maint')
+            hap_cmd(f'shutdown sessions server {BACKEND}/{lname}')
+            up_primaries.discard(lname)
+            nodes_state[lname]['tripped_by_watchdog'] = True
+            nodes_state[lname]['recover_passes'] = 0
+            tripped.append(lname)
+            for r in results:
+                if r['name'] == lname:
+                    r['action'] = 'tripped'
+                    r['trippedByWatchdog'] = True
+                    break
+            last_primary_candidate = None
+
+        # Phase 2: Backup-aware peak degradation guard
+        if len(up_primaries) >= 1 and last_primary_candidate is None:
+            # Case A: Normal healthy primary mode; restore any watchdog-tripped ipv4 backups
+            for b in ipv4_backups:
+                bname = b['name']
+                bst = statuses.get(bname, 'UNKNOWN')
+                bnst = nodes_state.get(bname)
+                if bnst and bnst.get('endpoint') == b['endpoint'] and bnst.get('tripped_by_watchdog') and bst.startswith('MAINT'):
+                    hap_cmd(f'set server {BACKEND}/{bname} state ready')
+                    bnst['tripped_by_watchdog'] = False
+                    bnst['recover_passes'] = 0
+                    recovered.append(bname)
+                    backup_results.append({
+                        'name': bname,
+                        'endpoint': b['endpoint'],
+                        'statusBefore': bst,
+                        'action': 'recovered',
+                        'trippedByWatchdog': False,
+                    })
+        else:
+            # Case B: Peak degradation mode (all primaries below TRIP_MIN_SPEED)
+            active_bk = None
+            for b in ipv4_backups:
+                bname = b['name']
+                bst = statuses.get(bname, 'UNKNOWN')
+                bnst = nodes_state.setdefault(bname, {'endpoint': b['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0})
+                if bnst.get('endpoint') != b['endpoint']:
+                    bnst = {'endpoint': b['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0}
+                    nodes_state[bname] = bnst
+                if active_bk is None and bst.startswith('UP'):
+                    active_bk = b
+                # A fast probe cannot make a DOWN or operator-disabled server eligible.
+                managed = bst.startswith('MAINT') and bnst['tripped_by_watchdog']
+                bprobe = probe_node(b['ip'], b['port']) if bst.startswith('UP') or managed else None
+                backup_results.append({
+                    'name': bname,
+                    'endpoint': b['endpoint'],
+                    'statusBefore': bst,
+                    'action': 'none',
+                    'trippedByWatchdog': bool(bnst.get('tripped_by_watchdog')),
+                    'probe': bprobe,
+                })
+
+            usable_primaries = [r for r in results if is_usable(r.get('retryProbe') or r.get('probe'))]
+            best_pri = max(usable_primaries, key=probe_speed) if usable_primaries else None
+
+            usable_backups = [r for r in backup_results if is_usable(r.get('probe'))]
+            best_bk = max(usable_backups, key=lambda r: float(r['probe']['pureSpeedBps'])) if usable_backups else None
+
+            use_backups = False
+            if best_bk is not None:
+                best_bk_speed = float(best_bk['probe']['pureSpeedBps'])
+                best_pri_speed = probe_speed(best_pri) if best_pri is not None else 0.0
+                if best_pri is None:
+                    use_backups = True
+                elif best_bk_speed >= TRIP_MIN_SPEED:
+                    use_backups = True
+                elif last_primary_candidate is None and best_bk_speed >= best_pri_speed * 0.90:
+                    use_backups = True
+                elif last_primary_candidate is not None and best_bk_speed >= best_pri_speed * 1.15:
+                    use_backups = True
+
+            if use_backups and best_bk is not None:
+                if last_primary_candidate is not None:
+                    lname = last_primary_candidate['name']
+                    hap_cmd(f'set server {BACKEND}/{lname} state maint')
+                    hap_cmd(f'shutdown sessions server {BACKEND}/{lname}')
+                    up_primaries.discard(lname)
+                    nodes_state[lname]['tripped_by_watchdog'] = True
+                    nodes_state[lname]['recover_passes'] = 0
+                    tripped.append(lname)
+                    for r in results:
+                        if r['name'] == lname:
+                            r['action'] = 'tripped'
+                            r['trippedByWatchdog'] = True
+                            break
+
+                best_bk_speed = float(best_bk['probe']['pureSpeedBps'])
+                bk_by_name = {r['name']: r for r in backup_results}
+                active_bk_entry = bk_by_name.get(active_bk['name']) if active_bk else None
+                if (
+                    active_bk_entry is not None
+                    and is_usable(active_bk_entry.get('probe'))
+                    and float(active_bk_entry['probe']['pureSpeedBps']) >= best_bk_speed * 0.80
+                ):
+                    chosen_bk = active_bk_entry
+                else:
+                    chosen_bk = best_bk
+
+                active_backup_name = chosen_bk['name']
+                chosen_bk_speed = float(chosen_bk['probe']['pureSpeedBps'])
+                chosen_idx = next(i for i, b in enumerate(ipv4_backups) if b['name'] == active_backup_name)
+
+                if chosen_bk['statusBefore'].startswith('MAINT'):
+                    hap_cmd(f'set server {BACKEND}/{active_backup_name} state ready')
+                    chosen_bk['action'] = 'recovered'
+                    recovered.append(active_backup_name)
+                else:
+                    chosen_bk['action'] = 'selected_active_backup'
+                nodes_state[active_backup_name]['tripped_by_watchdog'] = False
+                nodes_state[active_backup_name]['recover_passes'] = 0
+                chosen_bk['trippedByWatchdog'] = False
+
+                for idx, b in enumerate(ipv4_backups):
+                    bname = b['name']
+                    if bname == active_backup_name:
+                        continue
+                    b_entry = bk_by_name[bname]
+                    is_before = idx < chosen_idx
+                    is_slow_or_unusable = (
+                        not is_usable(b_entry.get('probe'))
+                        or float(b_entry['probe']['pureSpeedBps']) < chosen_bk_speed * 0.85
+                    )
+                    if (is_before or is_slow_or_unusable) and b_entry['statusBefore'].startswith('UP'):
+                        hap_cmd(f'set server {BACKEND}/{bname} state maint')
+                        hap_cmd(f'shutdown sessions server {BACKEND}/{bname}')
+                        nodes_state[bname]['tripped_by_watchdog'] = True
+                        nodes_state[bname]['recover_passes'] = 0
+                        b_entry['trippedByWatchdog'] = True
+                        b_entry['action'] = 'tripped'
+                        tripped.append(bname)
+            elif best_pri is not None:
+                best_pri_name = best_pri['name']
+                best_pri_speed = probe_speed(best_pri)
+                if last_primary_candidate is not None:
+                    lname = last_primary_candidate['name']
+                    last_entry = next(r for r in results if r['name'] == lname)
+                    last_probe = last_entry.get('retryProbe') or last_entry.get('probe')
+                    last_speed = probe_speed(last_entry)
+                    if is_usable(last_probe) and last_speed >= best_pri_speed * 0.80:
+                        last_entry['action'] = 'kept_as_best_primary'
+                    else:
+                        if best_pri['statusBefore'].startswith('MAINT'):
+                            hap_cmd(f'set server {BACKEND}/{best_pri_name} state ready')
+                            up_primaries.add(best_pri_name)
+                            nodes_state[best_pri_name]['tripped_by_watchdog'] = False
+                            nodes_state[best_pri_name]['recover_passes'] = 0
+                            best_pri['trippedByWatchdog'] = False
+                            best_pri['recoverPasses'] = 0
+                            best_pri['action'] = 'recovered'
+                            recovered.append(best_pri_name)
+                        if lname != best_pri_name:
+                            hap_cmd(f'set server {BACKEND}/{lname} state maint')
+                            hap_cmd(f'shutdown sessions server {BACKEND}/{lname}')
+                            up_primaries.discard(lname)
+                            nodes_state[lname]['tripped_by_watchdog'] = True
+                            nodes_state[lname]['recover_passes'] = 0
+                            last_entry['trippedByWatchdog'] = True
+                            last_entry['action'] = 'tripped'
+                            tripped.append(lname)
+                else:
+                    hap_cmd(f'set server {BACKEND}/{best_pri_name} state ready')
+                    up_primaries.add(best_pri_name)
+                    nodes_state[best_pri_name]['tripped_by_watchdog'] = False
+                    nodes_state[best_pri_name]['recover_passes'] = 0
+                    best_pri['trippedByWatchdog'] = False
+                    best_pri['recoverPasses'] = 0
+                    best_pri['action'] = 'recovered'
+                    recovered.append(best_pri_name)
+            elif last_primary_candidate is not None:
+                # No usable backup and no usable primary; keep last primary untouched (HAProxy still has cf-fallback)
+                lname = last_primary_candidate['name']
+                for r in results:
+                    if r['name'] == lname:
+                        r['action'] = 'skip_trip_no_usable_alternative'
+                        break
+
+        # Recompute backup count cleanly
+        post_statuses = get_haproxy_statuses()
+        up_backups = sum(1 for b in ipv4_backups if post_statuses.get(b['name'], '').startswith('UP'))
+        up_backups += sum(1 for name in other_backups if post_statuses.get(name, '').startswith('UP'))
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        state['checkedAt'] = now_iso
+        atomic(STATE_FILE, json.dumps(state, indent=2) + '\n', 0o600)
+
+        report = {
+            'schema': 1,
+            'ok': True,
+            'sourceGeneratedAt': source_gen,
+            'checkedAt': now_iso,
+            'tripped': tripped,
+            'recovered': recovered,
+            'upPrimariesAfter': sorted(up_primaries),
+            'upBackups': up_backups,
+            'nodes': results,
+        }
+        if backup_results:
+            report['activeBackup'] = active_backup_name
+            report['backups'] = backup_results
+        atomic(REPORT_FILE, json.dumps(report, indent=2) + '\n')
+
+        summary = {
+            'ok': True,
+            'checkedAt': now_iso,
+            'tripped': tripped,
+            'recovered': recovered,
+            'upPrimariesAfter': sorted(up_primaries),
+            'pureMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('pureMbps') for r in results},
+            'apparentMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('apparentMbps') for r in results},
+            'ttfbSec': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('ttfbSec') for r in results},
+        }
+        if any(b.get('probe') for b in backup_results):
+            summary['activeBackup'] = active_backup_name
+            summary['backupPureMbps'] = {b['name']: b.get('probe', {}).get('pureMbps') for b in backup_results if b.get('probe')}
+        print(json.dumps(summary), flush=True)
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

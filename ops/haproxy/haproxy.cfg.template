@@ -1,0 +1,62 @@
+global
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    master-worker
+    ca-base /etc/ssl/certs
+    tune.bufsize 65536
+
+defaults
+    mode tcp
+    option splice-auto
+    option tcpka
+    timeout connect 3s
+    timeout client 300s
+    timeout server 300s
+    timeout tunnel 30m
+    timeout check 3s
+    retries 2
+
+resolvers lan_dns
+    nameserver localdns 127.0.0.1:53
+    accepted_payload_size 8192
+    resolve_retries 3
+    timeout resolve 300s
+    timeout retry 2s
+    hold valid 300s
+    hold nx 60s
+    hold other 60s
+    hold refused 60s
+    hold timeout 60s
+
+frontend cloudflare_tls
+    bind 127.0.0.1:443
+    mode tcp
+    default_backend cloudflare_nodes
+
+backend cloudflare_nodes
+    mode tcp
+    balance leastconn
+    option redispatch
+    timeout connect 2500ms
+    default-server inter 15s fastinter 3s downinter 60s fall 3 rise 4 maxconn 64 check-ssl verify none check-sni probe.example.org
+    # MANAGED_CLOUDFLARE_SERVERS
+    server cf-fallback speed.cloudflare.com:443 check inter 60s downinter 300s backup maxconn 64 resolvers lan_dns init-addr libc,none weight 10 resolve-prefer ipv4
+
+listen statistics
+    bind 127.0.0.1:8404
+    mode http
+    http-request deny deny_status 403 unless { src 127.0.0.1/32 }
+    stats enable
+    stats uri /
+    stats refresh 5s
+    stats show-legends
+    stats show-node
+
+frontend prometheus
+    bind 127.0.0.1:8405
+    mode http
+    http-request use-service prometheus-exporter if { path /metrics }
+    http-request deny

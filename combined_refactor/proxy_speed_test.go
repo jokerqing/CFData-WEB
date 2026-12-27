@@ -85,13 +85,13 @@ func TestProxySpeedAbortsRoundThatCannotReachRequiredThroughput(t *testing.T) {
 }
 
 func TestProxySpeedTriesAlternatePortAndKeepsItsWSEvidence(t *testing.T) {
-	input := []iptestResult{{ipAddr: "216.236.59.147", port: 443}, {ipAddr: "216.236.59.147", port: 1891, wsDuration: 400 * time.Millisecond}, {ipAddr: "216.236.59.147", port: 1891}, {ipAddr: "43.174.218.1", port: 443}}
+	input := []iptestResult{{ipAddr: "192.0.2.1", port: 443}, {ipAddr: "192.0.2.1", port: 1891, wsDuration: 400 * time.Millisecond}, {ipAddr: "192.0.2.1", port: 1891}, {ipAddr: "192.0.2.2", port: 443}}
 	selected, groups := groupProxySpeedCandidates(input)
-	if len(selected) != 2 || len(groups["216.236.59.147"]) != 2 {
+	if len(selected) != 2 || len(groups["192.0.2.1"]) != 2 {
 		t.Fatal("must retain alternate ports without counting the IP twice")
 	}
 	var attempted []int
-	chosen, speed, speedErr := runProxySpeedAlternatives(context.Background(), groups["216.236.59.147"], 5, func(candidate iptestResult) (float64, string) {
+	chosen, speed, speedErr := runProxySpeedAlternatives(context.Background(), groups["192.0.2.1"], 5, func(candidate iptestResult) (float64, string) {
 		attempted = append(attempted, candidate.port)
 		if candidate.port == 443 {
 			return 0, "connection reset"
@@ -104,7 +104,7 @@ func TestProxySpeedTriesAlternatePortAndKeepsItsWSEvidence(t *testing.T) {
 }
 
 func TestProxyCandidatesCountDistinctPublicIPv4(t *testing.T) {
-	results := []iptestResult{{ipAddr: "43.169.18.179", port: 443}, {ipAddr: "43.169.18.179", port: 8443}, {ipAddr: "38.55.199.128", port: 443}, {ipAddr: "127.0.0.1", port: 1234}, {ipAddr: "192.168.88.18", port: 443}, {ipAddr: "::1", port: 443}}
+	results := []iptestResult{{ipAddr: "192.0.2.3", port: 443}, {ipAddr: "192.0.2.3", port: 8443}, {ipAddr: "192.0.2.4", port: 443}, {ipAddr: "127.0.0.1", port: 1234}, {ipAddr: "10.0.0.1", port: 443}, {ipAddr: "::1", port: 443}}
 	filtered := uniqueProxySpeedCandidates(results)
 	if len(filtered) != 2 || filtered[0].port != 443 {
 		t.Fatalf("must count only distinct public IPv4: %#v", filtered)
@@ -112,8 +112,8 @@ func TestProxyCandidatesCountDistinctPublicIPv4(t *testing.T) {
 }
 
 func TestProxySpeedUsesCandidateAndProductionTransport(t *testing.T) {
-	cfg := proxySpeedConfig{Enabled: true, URI: "vless://test-user@192.168.88.18:443?security=tls&type=ws&sni=worker.example&host=worker.example&path=%2Fproxyip%3Drelay.example%3A443&fp=chrome&alpn=http%2F1.1"}
-	data, err := proxySpeedXrayConfig(cfg, "43.174.218.1", 443, 12345)
+	cfg := proxySpeedConfig{Enabled: true, URI: "vless://test-user@192.0.2.5:443?security=tls&type=ws&sni=worker.example&host=worker.example&path=%2Fproxyip%3Drelay.example%3A443&fp=chrome&alpn=http%2F1.1"}
+	data, err := proxySpeedXrayConfig(cfg, "192.0.2.2", 443, 12345)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,17 +121,18 @@ func TestProxySpeedUsesCandidateAndProductionTransport(t *testing.T) {
 	if json.Unmarshal(data, &value) != nil {
 		t.Fatal("invalid config")
 	}
-	for _, v := range []string{"43.174.218.1", "worker.example", "/proxyip=relay.example:443", "chrome", "127.0.0.1"} {
+	for _, v := range []string{"192.0.2.2", "worker.example", "/proxyip=relay.example:443", "chrome", "127.0.0.1"} {
 		if !strings.Contains(string(data), v) {
 			t.Fatalf("missing %s", v)
 		}
 	}
-	if strings.Contains(string(data), "192.168.88.18") {
+	if strings.Contains(string(data), "192.0.2.5") {
 		t.Fatal("measurement must dial candidate, not load balancer")
 	}
 }
 
 func TestProxySpeedPublicationMinimumIsIndependentOfSearchTarget(t *testing.T) {
+	t.Setenv("CFDATA_SOURCE_IP", "192.0.2.10")
 	for _, count := range []int{0, 2, 3, 9, 10} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			cfg := &cliConfig{nsbSpeedLimit: 10, nsbSpeedMin: 5, wsProbe: wsProbeConfig{Enabled: true, Attempts: 3, MaxLatencyMS: 800}}
@@ -143,7 +144,7 @@ func TestProxySpeedPublicationMinimumIsIndependentOfSearchTarget(t *testing.T) {
 			started := time.Now().Add(-time.Second)
 			var rows []cliResultRow
 			for i := 0; i < count; i++ {
-				ip := fmt.Sprintf("8.8.4.%d", i+1)
+				ip := fmt.Sprintf("198.51.100.%d", i+1)
 				endpoint := ip + ":443"
 				proof := proxySpeedProof{Endpoint: endpoint, CheckedAt: time.Now().Unix(), MinimumMbps: 50, Rows: make([]proxySpeedRound, proxySpeedRounds)}
 				proxySpeedProofs.Store(endpoint, proof)
@@ -165,10 +166,14 @@ func TestProxySpeedPublicationMinimumIsIndependentOfSearchTarget(t *testing.T) {
 				t.Fatal(err)
 			}
 			var manifest struct {
-				Nodes []proxySpeedProof `json:"nodes"`
+				SourceIP string
+				Nodes    []proxySpeedProof `json:"nodes"`
 			}
 			if err := json.Unmarshal(data, &manifest); err != nil {
 				t.Fatal(err)
+			}
+			if manifest.SourceIP != "192.0.2.10" {
+				t.Fatal("measurement source mismatch")
 			}
 			if len(manifest.Nodes) != count {
 				t.Fatalf("must publish actual results without padding to target: got %d want %d", len(manifest.Nodes), count)

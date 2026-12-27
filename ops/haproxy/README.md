@@ -1,17 +1,87 @@
-# HAProxy 主节点选取补丁
+# 从 CFData 测速到 HAProxy 切换
 
-此目录对应独立部署的 Python 更新器 `cf-haproxy-update`，只修改 `select_primary_tier`。CFData 的 Go 程序、测速门槛、定时任务和 HAProxy 的运行配置均不在补丁中。
+本目录包含两个主机角色的完整 Python 脚本。原 `primary-diversity.patch` 的选点规则已合入更新器，部署时无需再打补丁。Go 测速程序和 Xray 依赖见 [Google 代理测速](../../combined_refactor/GOOGLE_PROXY_SPEED.md)。
 
-调用方应先验证 IPv4 端点、握手和多轮下载证据，并按原综合分从高到低排列。默认第一轮按最高分的 65% 选主节点，每个 /24 先选一台。若主层只有一台、候选总数至少三台且还允许增加主节点，才尝试从其他 /24 补一台。补充节点需同时满足以下条件。
+| 位置 | 程序 | 触发方式与职责 |
+| --- | --- | --- |
+| 测速端 | CFData-WEB | 非标定时任务完成后，用三轮 Google 文件下载结果原子发布 schema 3 清单 |
+| 测速端 | `cfdata-export-haproxy` | SSH 强制命令读取清单和地区标签，最多输出 20 个节点 |
+| 测速端 | `cfdata-push.path` 和同名服务 | 文件更新时通过独立 SSH 密钥通知代理端立即拉取，可选 |
+| 代理端 | `cf-haproxy-update` | 开机约 30 秒后启动，每 15 分钟拉取一次。验证证据、渲染、校验并按需重载 |
+| 代理端 | `cf-haproxy-watchdog` | 开机约 3 分钟后启动，每 5 分钟探测，通过本机管理套接字切换节点 |
 
-- 最低单轮吞吐至少 60 Mbps。
-- 平均握手耗时不超过调用方上限，默认 800 ms。
-- 综合分至少为最高分的 50%。
+## 上线前
 
-如果没有符合条件的独立节点，保留原 65% 门槛下可用的第二台。其余节点按原顺序进入备层。不同 /24 不能保证运营商或物理路径相互独立。
+使用 Linux、systemd、Python 3.10+、OpenSSH。代理端还需 curl、CA 证书及带 OpenSSL 和 Prometheus 导出功能的 HAProxy 3.0。下列安装命令在各自主机的本目录以管理员身份执行。先备份已有脚本、单元和覆盖文件、环境文件、SSH 限制规则、HAProxy 配置及模板，记录当前启用的定时器。升级时先停用旧触发器，避免新旧配置混用。
 
-## 验证
+所有例子使用文档地址或回环地址。保留了程序依赖的公共下载地址和 Cloudflare 公共 IPv4 网段表。上线前核对网段表。不要提交部署环境文件、SSH 密钥、主机指纹、用户节点、订阅、清单或运行报告。
 
-从该目录运行 `python3 test_primary_diversity.py -v`。测试在临时目录应用和反向应用补丁，候选数据使用文档示例地址。
+## 测速端
 
-如需核对未改动的更新器，将其副本命名为 `cf-haproxy-update`，在副本目录运行 `git apply --check /path/to/primary-diversity.patch`。已经更新的版本可用 `git apply --reverse --check` 核对。检查失败时先比较选择函数版本。无需提交完整的生产脚本或配置文件。
+1. 按 Go 文档启用真实代理测速，将程序目录映射到宿主机 `/opt/cfdata/runtime`。在 **CFData 进程** 的环境中设置 `CFDATA_SOURCE_IP`，例如 `192.0.2.10`。容器部署需显式传入。该值标识测速实例，可与 SSH 宿主机地址不同。代理端必须配置相同值。它不控制出站路由。
+2. 使用 `nsb`、三次 WS 握手、平均上限 1–1200 ms、`speedMin` 至少 4 MiB/s，并指定 Go 文档中的 Google URL。间隔应短于清单有效期 16 小时，预留任务失败和重试时间。至少三个合格 IP 才发布。可将自管候选写入程序目录下的 `cfdata-curated-candidates.txt`，通过已有认证策略下的 `/curated-candidates.txt` 读取，最大 64 KiB。
+3. 安装并检查导出器。专用导出账号应能遍历目录并只读访问 `cfdata-proxy-quality.json` 和可选的 `scheduled-nsb-results.txt`。注意原子替换后的文件权限。若用运行账号授权，务必限制 SSH 密钥的命令。不要对整个目录开放读取。
+
+```sh
+install -Dm755 cfdata-export-haproxy /usr/local/libexec/cfdata-export-haproxy
+/usr/local/libexec/cfdata-export-haproxy >/dev/null
+```
+
+导出器按 `IP:端口#机房-国家` 解析标签。优先选择非官方网段，不足六个时用官方网段补足。亚太和北美组各优先取十个，再按最低轮速填充余位。输出上限 40,000 字节，原始清单上限 500,000 字节。
+
+## 代理端
+
+```sh
+install -d -m 700 /etc/cf-haproxy /var/lib/cf-haproxy
+install -m 755 cf-haproxy-update cf-haproxy-watchdog /usr/local/sbin/
+install -m 644 systemd/cf-haproxy-*.service systemd/cf-haproxy-*.timer /etc/systemd/system/
+install -Dm644 systemd/cf-haproxy-update.service.d/override.conf /etc/systemd/system/cf-haproxy-update.service.d/override.conf
+install -m 640 haproxy.cfg.template /etc/haproxy/haproxy.cfg.template
+test -e /etc/cf-haproxy/update.env || install -m 600 update.env.example /etc/cf-haproxy/update.env
+```
+
+- 编辑 `update.env` 中的来源 IPv4 和 `用户@主机`。覆盖文件默认将节点数限制为 10，可设 3–32，实际还受导出上限约束。
+- 在 `/etc/cf-haproxy/` 安全配置独立的 `source_ed25519` 私钥（0600）和已核实的 `source_known_hosts`。在测速端为相应公钥添加 `restrict,command="/usr/local/libexec/cfdata-export-haproxy"` 前缀。限制来源地址，禁止通用 shell 和转发。更新器始终校验主机身份。
+- 修改已安装模板的 TLS 监听地址、可用 DNS 服务器和健康检查 SNI。保留唯一的 `# MANAGED_CLOUDFLARE_SERVERS` 标记及其四个前导空格。统计页和指标端口默认只绑定回环。管理套接字具有断开会话的权限，仅允许可信管理进程使用。
+- 现有部署先确认当前 `/etc/haproxy/haproxy.cfg` 可用并仅承载该服务，更新器会用整个模板替换它。新装时可先将已编辑的模板作为初始配置，执行 `haproxy -c -f /etc/haproxy/haproxy.cfg` 后启动 HAProxy。未写入测速节点时仅有 DNS 备用服务器。
+
+```sh
+systemctl daemon-reload
+systemctl start cf-haproxy-update.service
+systemctl show cf-haproxy-update.service -p Result
+haproxy -c -f /etc/haproxy/haproxy.cfg
+```
+
+检查 `/var/lib/cf-haproxy/status.json` 的 `ok`、`healthyCount` 和 `sourceGeneratedAt`，确认实际客户端连通、出口和 SNI。确认允许看门狗中断慢节点会话后，再执行 `systemctl enable --now cf-haproxy-update.timer cf-haproxy-watchdog.timer`。
+
+## 可选的即时通知
+
+测速端单独配置 `/etc/cf-haproxy/push_ed25519`（0600）和核实后的 `push_known_hosts`。在代理端为这把公钥设置 `restrict,command="/usr/bin/systemctl start --no-block cf-haproxy-update.service"`，账号仅授予启动此服务所需的权限。不要复用拉取私钥。通知本身不传输节点。
+
+```sh
+install -d -m 700 /etc/cf-haproxy
+test -e /etc/cf-haproxy/push.env || install -m 600 push.env.example /etc/cf-haproxy/push.env
+install -m 644 systemd/cfdata-push.* /etc/systemd/system/
+systemctl daemon-reload
+# 先编辑 push.env，填写代理端的 SSH 目标
+systemctl start cfdata-push.service
+systemctl enable --now cfdata-push.path
+```
+
+在代理端核对更新器实际执行结果。通知失败时，15 分钟定时拉取仍可独立工作。
+
+## 选点与晚高峰排查
+
+更新器逐轮核对 HTTP 206、50,000,000 字节、耗时及 Mbps，按 `最低轮 Mbps / max(100, 平均握手毫秒数)^0.35` 排序。每个 /24 优先最多两台，节点不足三台时允许补回同段节点。地区分组用于统计，模板只生成一个后端。
+
+主层优先考虑平均握手不超过 800 ms 的节点，全部超限时回退到已通过清单验证的集合。通常按最高分的 65% 和每个 /24 一台选出最多四台。候选至少三台而主层仅一台时，尝试补一台不同 /24、最低轮至少 60 Mbps、平均握手不超过 800 ms、得分至少为最高分 50% 的节点。否则保留原门槛内的第二台。不同 /24 仍可能共享出口。
+
+看门狗用 Cloudflare 的 6 MB 下载独立抽查。纯传输速度扣除首字节等待，表观速度包含等待。正常判定要求 HTTP 200、至少 3 MB、首字节不超过 3.5 秒、纯传输至少 20 Mbps。失败后等待两秒复测，停用时会**断开该节点现有会话**。最后一个主节点会先与备机比较。常规恢复需连续两次达到 32 Mbps，全部降速时另有保底选择。仓库版在清单换代时保留同名同端点的停用记录，并跳过非本程序停用的备机和已下线备机。
+
+对照同一时段的 `status.json`、`watchdog.json`、`watchdog-state.json` 和客户端吞吐。记录实际选中节点、初测与复测、首字节、主备切换及客户端速率分布。报告只保留最近一次，需在本地按时采样。Google 代理下载、看门狗直连抽查和客户端实际吞吐的路径与计时口径不同。
+
+## 离线验证与回滚
+
+在本目录运行 `python3 -B -m unittest discover -v`。测试直接加载三个程序，网络、管理套接字及重载使用模拟对象。安装脚本后可运行 `systemd-analyze verify systemd/*.service systemd/*.timer systemd/*.path`。Go 部分在 `combined_refactor/` 运行 `go test ./...`。
+
+更新器在配置变更前执行语法校验，重载失败时尝试恢复 `/etc/haproxy/haproxy.cfg.quality-rollback` 并再次重载。该文件只保存上次替换前的版本。手工回滚时先在测速端停用可选的 `cfdata-push.path`，再在代理端停用两个 timer，确认一次性服务已结束。恢复备份的模板、环境、程序、单元和已知可用配置，执行 `systemctl daemon-reload` 和 `haproxy -c -f /etc/haproxy/haproxy.cfg`。验证成功后执行 `systemctl reload haproxy`，核对节点运行状态与连接，再恢复原触发器。已中断的连接需要客户端重连。

@@ -1,0 +1,8 @@
+[Unit]
+Description=Lightweight throughput watchdog for HAProxy cloudflare_nodes
+After=network-online.target haproxy.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cf-haproxy-watchdog

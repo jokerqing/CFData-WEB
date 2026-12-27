@@ -11,7 +11,7 @@ import (
 
 func TestCuratedCandidateFileIsServedWithoutCaching(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "candidates.txt")
-	first := "8.8.4.1:443\n8.8.4.2:8443\n"
+	first := "192.0.2.1:443\n192.0.2.2:8443\n"
 	if err := os.WriteFile(path, []byte(first), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestCuratedCandidateFileIsServedWithoutCaching(t *testing.T) {
 			t.Fatal("HEAD returned a body")
 		}
 	}
-	updated := "8.8.4.3:443\n"
+	updated := "192.0.2.3:443\n"
 	if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
 		t.Fatal(err)
 	}

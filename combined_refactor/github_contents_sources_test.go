@@ -19,15 +19,15 @@ func TestGitHubContentsSourceReturnsRawIPList(t *testing.T) {
 		url string
 		raw bool
 	}{
-		{"https://api.github.com/repos/ymyuuu/IPDB/contents/BestCF/bestcfv4.txt?ref=main", true},
-		{"https://api.github.com/repos/love-ztm/cfip/contents/ubest_ips.txt?ref=main", true},
+		{"https://api.github.com/repos/owner/repo/contents/pool/ipv4.txt?ref=main", true},
+		{"https://api.github.com/repos/owner/repo/contents/list.txt?ref=main", true},
 		{"https://api.github.com/repos/owner/repo/releases/latest", false},
 		{"https://api.github.com/repos/owner/repo/contents", false},
 		{"https://api.github.com.example/repos/owner/repo/contents/ip.txt", false},
-		{"https://bestcf.pages.dev/xinyitang3/ipv4.txt", false},
+		{"https://pool.example.org/list/ipv4.txt", false},
 	} {
 		t.Run(tc.url, func(t *testing.T) {
-			const list = "104.16.1.1:443\n104.16.1.2:443\n"
+			const list = "192.0.2.1:443\n192.0.2.2:443\n"
 			upstreamHTTPClient = &http.Client{Transport: sourceURLTransport(func(r *http.Request) (*http.Response, error) {
 				if got := r.Header.Get("Accept"); (got == "application/vnd.github.raw+json") != tc.raw {
 					t.Fatalf("unexpected raw content negotiation: %q", got)
