@@ -83,6 +83,9 @@ def validate_source(payload, now=None, history_dir=None):
             raise ValueError('duplicate endpoint')
         if e.split(':')[0] in seen_ips:
             raise ValueError('duplicate node IP')
+        if node.get('hkWatch') and (node.get('dc') != 'HKG' or not e.endswith(':443')
+                                   or not float(node['minimumMbps']) > 50):
+            raise ValueError('invalid HK watch evidence')
         seen.add(e)
         seen_ips.add(e.split(':')[0])
         checked = float(node['checkedAt'])
@@ -120,7 +123,11 @@ def validate_source(payload, now=None, history_dir=None):
     limit = int(os.environ.get('CF_HAPROXY_MAX_NODES', '10'))
     if not MIN_NODES <= limit <= 32:
         raise ValueError('invalid CF_HAPROXY_MAX_NODES')
-    all_nodes = cap_slash24(ordered, limit, min_fill=MIN_NODES)
+    # Preserve two independent backup slots without raising the total cap.
+    reserved = [n for n in ordered if n.get('hkWatch')][:min(2, limit - 1)]
+    priority = reserved + [n for n in ordered if not n.get('hkWatch')]
+    chosen = cap_slash24(priority, limit, min_fill=MIN_NODES)
+    all_nodes = [n for n in ordered if n in chosen]
     apac_nodes = cap_slash24([n for n in ordered if n.get('regionGroup') == 'apac'], limit)
     return all_nodes, apac_nodes
 
@@ -202,7 +209,11 @@ def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=P
 
 def build(template, all_nodes, apac_nodes):
     template = re.sub(r'(?m)^\s*server cf(?:apac(?:bk)?|us(?:bk)?|direct(?:bk)?|bk)?\d+\s+.*\n?', '', template)
-    cf_primary, cf_backup = select_primary_tier(all_nodes, 1, 4, 0.65, PRIMARY_MAX_WS_MS)
+    regular = [n for n in all_nodes if not n.get('hkWatch')]
+    if not regular:
+        raise ValueError('no regular primary candidates')
+    cf_primary, _ = select_primary_tier(regular, 1, 4, 0.65, PRIMARY_MAX_WS_MS)
+    cf_backup = [n for n in all_nodes if n not in cf_primary]
     all_entries = format_servers('cf', cf_primary) + format_servers('cfbk', cf_backup, backup=True)
     template = render_section(template, MARKER_ALL, all_entries)
     return template
@@ -279,6 +290,7 @@ def main():
                 'sourceGeneratedAt': source['generatedAt'],
                 'healthyCount': len(all_nodes),
                 'historyOK': all('stability' in n for n in all_nodes),
+                'hkReserved': sum(bool(n.get('hkWatch')) for n in all_nodes),
                 'historyRated': sum(n.get('stability', {}).get('samples', 0) > 0 for n in all_nodes),
                 'apacCount': len(apac_nodes),
                 'changed': changed,
@@ -298,7 +310,7 @@ def main():
         status['checkedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
         summary = {k: status[k] for k in (
-            'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated', 'sourceGeneratedAt', 'checkedAt'
+            'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated', 'hkReserved', 'sourceGeneratedAt', 'checkedAt'
         ) if k in status}
         print(json.dumps(summary), flush=True)
         return 0 if status['ok'] else 1

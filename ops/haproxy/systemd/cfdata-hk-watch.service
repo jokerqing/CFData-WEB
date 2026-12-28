@@ -1,0 +1,11 @@
+[Unit]
+Description=Independent private Hong Kong proxy observations
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/docker exec --user 65532:65532 cfdata /app/cfdata-hk-watch --observe-hkg
+TimeoutStartSec=340
+Nice=10

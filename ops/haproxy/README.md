@@ -27,7 +27,31 @@ install -Dm755 cfdata-export-haproxy /usr/local/libexec/cfdata-export-haproxy
 /usr/local/libexec/cfdata-export-haproxy >/dev/null
 ```
 
-导出器按 `IP:端口#机房-国家` 解析标签。优先选择非官方网段，不足六个时用官方网段补足。亚太和北美组各优先取十个，再按最低轮速填充余位。输出上限 40,000 字节，原始清单上限 500,000 字节。
+导出器按 `IP:端口#机房-国家` 解析标签。常规组优先选择非官方网段，不足六个时用官方网段补足。亚太和北美组各优先取十个，再按最低轮速填充余位。输出上限 40,000 字节，原始清单上限 500,000 字节。
+
+### 可选的香港独立观察组
+
+普通测速在满足数量目标后结束，延迟排序靠后的地址可能没有机会下载。独立观察命令直接读取本地名单，逐一核对指定域名的 TLS、实际 HKG 机房、三次 WS 握手和三次 Google 文件下载。它不会启动 Web 服务，也不改动常规调度、普通测速清单或公开上传结果。
+
+1. 用当前版本的 `combined_refactor` 构建 Linux 版，另存为运行目录中的 `cfdata-hk-watch`，无需替换 Web 主程序。该命令使用同目录已有的调度和代理配置、Xray、证书。容器必须已启用 NSB 定时任务，使用三次 WS、最多 1200 ms 平均延迟与固定下载目标。
+2. 在运行目录创建权限 0600 的 `cfdata-hk-watch.json`，归容器运行用户所有。内容为 1–6 个互不重复的、自行核实且可供测试的官方 IPv4 字符串组成的 JSON 数组，不含端口。固定使用 443。不要把真实名单放入仓库。观察进程只读这个文件，导出器按本地官方段表二次筛选。
+3. 核对容器名、用户、挂载与定时器。示例按下文五轮计划各提前 12 分钟，使用 Asia/Shanghai。调整常规测速时间时同步调整定时器。避免同时跑两轮。每次最多下载 900 MB 有效负载，单次下载达到 8 秒即无法再超过 50 Mbps，提前终止该候选。每日五轮上限约 4.5 GB，未计协议开销。
+
+```sh
+# 在仓库根目录执行构建，随后在测速主机安装
+(cd combined_refactor && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../release_assets/cfdata-test .)
+install -m 755 release_assets/cfdata-test /opt/cfdata/runtime/cfdata-hk-watch
+install -m 644 ops/haproxy/systemd/cfdata-hk-watch.* /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cfdata-hk-watch.timer
+systemctl list-timers cfdata-hk-watch.timer
+```
+
+每次写入私有目录 `cfdata-hk-history/`，运行时清理超过 14 天的观察记录。每个候选分别记录机房、握手次数、时延和判定。三轮完整下载均超过 50 Mbps 才能入围。高延迟样本仍可留存吞吐供分析，不能绕过 WS 门槛。导出器读取清单生成前最近一批已完成的观察，开始时间须在生成前一小时内。新观察不会改变已发布代次的选人。缺失、过期、握手证据不全或入口漂移时不占独立名额。
+
+独立组按最低轮速度优先，最多保留两个地址，使用原有导出 20 个、入选 10 个的容量，按 IP 去重。保留位标注 `hkWatch`，只进入备机层，仍须通过清单完整性、吞吐、时效和 WS 校验。常规组可补足空位。通过 `status.json` 中的 `hkReserved` 和实际渲染的备机清单验证。仅查看计数和匿名代号，勿把报告原文放入公开日志。
+
+可通过停用观察定时器、移走私有名单并在下一代清单恢复普通选点来撤回独立组。需要立即回退时，同时还原已备份的导出器、更新器、看门狗和配置，校验配置后平滑重载，核对服务和长连接。不要把旧清单伪装成新代次。
 
 ## 代理端
 
@@ -81,6 +105,14 @@ systemctl enable --now cfdata-push.path
 
 对照同一时段的 `status.json`、`watchdog.json`、`watchdog-state.json` 和客户端吞吐。记录实际选中节点、初测与复测、首字节、主备切换及客户端速率分布。报告只保留最近一次，需在本地按时采样。Google 代理下载、看门狗直连抽查和客户端实际吞吐的路径与计时口径不同。
 
+### 真实代理下载辅助判据
+
+看门狗只读更新器已验证的本地证据，按完整 IP 与端口匹配。以节点实际检查时间计，最多使用 45 分钟。必须是有效代次、完整三次 WS、三轮 HTTP 206、每轮 50,000,000 字节且各自超过 50 Mbps。缺失、超时或证据不一致时按原有直连规则执行。过期证据不因同一代次再次拉取而续期。看门狗本身不启动代理下载。
+
+- 主节点只有在首测和复测均正常返回、满足字节数与首字节要求，且两次纯传输均在 10 至不足 20 Mbps 时，才可凭同一份证据多观察一轮。仅允许一次，记录在节点状态的 `proxyGraceAt`。超时、不可用和低于 10 Mbps 不会获得宽限。
+- 首次从主机切换到备机时，直连至少 20 Mbps 且达到最快可用备机 90% 的候选可以比较代理最低轮速。无合格证据则保持原选择。已在备机模式时不改变驻留、连续胜出、增益和紧急切换逻辑。
+- `watchdog.json` 和日志的 `proxyAssist` 给出新鲜证据数量、获得宽限的主机代号和因代理成绩调整的首次备机。未触发时分别为空数组或 null。应同时复核实际活跃备机和客户端数据。
+
 ### 备机切换与长连接
 
 保持模板默认的单活备机顺序。最后一个主节点需要让位时，首次启用备机无需等待。已经由备机承载流量时，普通换机须同时满足以下条件。
@@ -93,7 +125,7 @@ systemctl enable --now cfdata-push.path
 
 看门狗使用 `MAINT` 停止分配新连接，保留已有会话。即使紧急切换也不批量关闭连接。旧流仍经过原端点，可能因链路故障、对端断开或超时结束。不要在自定义配置中启用会在切换时批量断开会话的策略。启用前核对 HAProxy 实际行为。
 
-查看 `watchdog.json` 或服务日志的 `sessionPolicy`、`backupDecision`。其中 `previous`、`candidate` 和 `active` 分别表示原备机、最快候选和事后按配置顺序得到的活动备机，`wins` 和 `dwellSec` 记录连续胜出次数与驻留秒数。按 `reason` 区分防抖等待、正常换机和紧急绕过。结合 HAProxy 日志、连接数及客户端证据判断是否中断，切换时的活跃会话数不能直接当作断线数。
+查看 `watchdog.json` 或服务日志的 `sessionPolicy`、`backupDecision`。其中 `previous`、`candidate` 和 `active` 分别表示原备机、本轮候选和事后按配置顺序得到的活动备机，`wins` 和 `dwellSec` 记录连续胜出次数与驻留秒数。按 `reason` 区分防抖等待、正常换机和紧急绕过。结合 HAProxy 日志、连接数及客户端证据判断是否中断，切换时的活跃会话数不能直接当作断线数。
 
 在装有 HAProxy 的 Linux 上运行 `python3 -B -m unittest test_live_handoff -v`。测试启动私有实例，用模拟探测速率触发主备切换，使用真实 TCP 长连接持续验证原有会话。机器未安装 HAProxy 时此项跳过。
 

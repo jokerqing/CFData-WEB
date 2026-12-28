@@ -1,0 +1,13 @@
+[Unit]
+Description=Observe Hong Kong candidates before scheduled CFData batches
+
+[Timer]
+OnCalendar=*-*-* 02,12:18:00 Asia/Shanghai
+OnCalendar=*-*-* 19:13:00 Asia/Shanghai
+OnCalendar=*-*-* 19:58:00 Asia/Shanghai
+OnCalendar=*-*-* 21:18:00 Asia/Shanghai
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

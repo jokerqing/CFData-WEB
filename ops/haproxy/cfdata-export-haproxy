@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import ipaddress, json, sys, time
+import ipaddress, json, math, sys, time
 from pathlib import Path
 
 APAC_COUNTRIES = {'HK', 'SG', 'JP', 'KR', 'TW', 'MO', 'MY', 'TH', 'VN', 'PH', 'ID', 'AU', 'NZ', 'IN'}
@@ -51,6 +51,53 @@ def load_region_tags(path):
         tags[ep] = (dc, country, classify_region(dc, country))
     return tags
 
+def hk_reserve(runtime, manifest):
+    """Use only the last completed observation preceding this generation."""
+    directory = runtime / 'cfdata-hk-history'
+    try:
+        allowed = set(json.loads((runtime / 'cfdata-hk-watch.json').read_bytes()))
+        if not 1 <= len(allowed) <= 6:
+            return []
+        generated = int(manifest['generatedAt'])
+        snapshots = sorted(directory.glob('????????T??????Z.json'), reverse=True)
+        for path in snapshots:
+            if path.stat().st_size > 32768:
+                continue
+            report = json.loads(path.read_bytes())
+            end = int(report['finishedAt'])
+            if end > generated:
+                continue
+            if not generated - 3600 <= int(report['startedAt']) <= end:
+                return []
+            chosen = {}
+            for sample in report['samples']:
+                if sample.get('outcome') != 'qualified' or sample.get('colo') != 'HKG':
+                    continue
+                proof = sample['proof']
+                ep = proof['endpoint']
+                ip, port = ep.split(':')
+                if (ip not in allowed or port != '443' or ep != sample['endpoint']
+                        or not is_cf_official(ep) or proof['wsAttempts'] != 3
+                        or not 0 < proof['wsAverageMilliseconds'] <= manifest['wsMaxLatencyMs']
+                        or not report['startedAt'] <= proof['checkedAt'] <= end
+                        or len(proof['rows']) != 3 or proof['minimumMbps'] <= 50
+                        or proof['minimumMbps'] < manifest['thresholdMbps']):
+                    continue
+                rows = proof['rows']
+                if not all(r['status'] == 206 and r['bytes'] == 50_000_000
+                           and 0 < r['seconds'] <= 15.5 and r['mbps'] > 50
+                           and math.isclose(400 / r['seconds'], r['mbps'], rel_tol=1e-6)
+                           for r in rows):
+                    continue
+                if min(r['mbps'] for r in rows) != proof['minimumMbps']:
+                    continue
+                chosen[ep] = dict(proof, dc='HKG', country='HK', regionGroup='apac', hkWatch=True)
+            return sorted(chosen.values(), key=lambda n: (-n['minimumMbps'], n['endpoint']))[:6]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        pass
+    return []
+
+
 def export(runtime):
     path = runtime / 'cfdata-proxy-quality.json'
     with path.open('rb') as f:
@@ -63,6 +110,7 @@ def export(runtime):
     tags = load_region_tags(runtime / 'scheduled-nsb-results.txt')
     enriched = []
     for node in value.get('nodes', []):
+        node.pop('hkWatch', None)
         ep = node.get('endpoint', '')
         if ep in tags:
             dc, country, rgroup = tags[ep]
@@ -92,7 +140,11 @@ def export(runtime):
                 picked_eps.add(n['endpoint'])
                 if len(selected) >= 20:
                     break
-    value['nodes'] = selected[:20]
+    watched = hk_reserve(runtime, value)[:2]
+    ips = {n['endpoint'].split(':')[0] for n in watched}
+    ordinary = [n for n in selected if n['endpoint'].split(':')[0] not in ips]
+    # The independent list never reduces the ordinary export below 18.
+    value['nodes'] = ordinary[:20 - len(watched)] + watched
 
     out = json.dumps(value, separators=(',', ':')).encode('utf-8')
     if len(out) > 40000:

@@ -140,6 +140,13 @@ func hasNoColorArg() bool {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--observe-hkg" {
+		if err := runHKWatch(); err != nil {
+			fmt.Fprintln(os.Stderr, "HK watch failed")
+			os.Exit(1)
+		}
+		return
+	}
 	rewriteBoolFlagArgs()
 	if !enableTerminalANSI() || os.Getenv("NO_COLOR") != "" || hasNoColorArg() {
 		disableANSIColors()

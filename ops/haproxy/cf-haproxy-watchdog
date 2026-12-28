@@ -200,6 +200,59 @@ def read_json(path: Path, default: dict) -> dict:
         return dict(default)
 
 
+# A direct edge sample and an end-to-end transfer measure different paths.
+# Evidence is local to this exact endpoint, never to a reused server slot.
+PROXY_MAX_AGE = 45 * 60
+PROXY_MIN_MBPS = 50
+
+
+def proxy_evidence(status, now):
+    evidence = {}
+    if status.get('ok') is not True or not status.get('sourceOK'):
+        return evidence
+    try:
+        generation = int(status['sourceGeneratedAt'])
+        for node in status['selected']:
+            checked = int(node['checkedAt'])
+            if not now - PROXY_MAX_AGE <= checked <= generation <= now:
+                continue
+            if node['wsAttempts'] != 3 or not 0 < node['wsAverageMilliseconds'] <= 1200:
+                continue
+            rows = node['rows']
+            if len(rows) != 3 or not all(
+                row['status'] == 206 and row['bytes'] == 50_000_000
+                and 0 < row['seconds'] <= 15.5 and row['mbps'] > PROXY_MIN_MBPS
+                and abs(400 / row['seconds'] - row['mbps']) < 0.001
+                for row in rows
+            ):
+                continue
+            value = min(row['mbps'] for row in rows)
+            if value == node['minimumMbps']:
+                evidence[node['endpoint']] = (checked, round(value, 2))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return {}
+    return evidence
+
+
+def proxy_grace(nst, proof, first, second):
+    """Allow one extra evaluation per fresh proof, only for moderate slowdowns."""
+    if not proof or nst.get('proxyGraceAt') == proof[0]:
+        return False
+    if not all(p and p.get('rc') == 0 and is_usable(p) and p['sizeBytes'] >= MIN_BYTES
+               and EMERGENCY_BPS <= p['pureSpeedBps'] < TRIP_MIN_SPEED
+               for p in (first, second)):
+        return False
+    nst['proxyGraceAt'] = proof[0]
+    return True
+
+
+def initial_backup(usable, best, evidence):
+    """Break a near tie only at first failover. Never change incumbent votes."""
+    floor = max(TRIP_MIN_SPEED, .90 * probe_speed(best))
+    near = [b for b in usable if b['endpoint'] in evidence and probe_speed(b) >= floor]
+    return max(near, key=lambda b: (evidence[b['endpoint']][1], probe_speed(b)), default=best)
+
+
 def choose_backup(state, active, best, now):
     """Debounce a live backup, never the first failover from a primary."""
     info = {'previous': active['name'] if active else None,
@@ -256,7 +309,10 @@ def main() -> int:
         observed = int(time.time())
         failures = {}
         statuses = get_haproxy_statuses(failures)
-        source_gen = read_json(STATUS_FILE, {}).get('sourceGeneratedAt', 0)
+        status = read_json(STATUS_FILE, {})
+        source_gen = status.get('sourceGeneratedAt', 0)
+        evidence = proxy_evidence(status, observed)
+        assist = {'eligible': len(evidence), 'grace': [], 'initialPreference': None}
 
         state = read_json(STATE_FILE, {'sourceGeneratedAt': source_gen, 'nodes': {}})
         # A new manifest may leave HAProxy unchanged and servers still in MAINT.
@@ -306,6 +362,9 @@ def main() -> int:
                     if is_pass(retry_probe, TRIP_MIN_SPEED):
                         nst['tripped_by_watchdog'] = False
                         nst['recover_passes'] = 0
+                    elif proxy_grace(nst, evidence.get(n['endpoint']), probe, retry_probe):
+                        action = 'proxy_grace'
+                        assist['grace'].append(name)
                     else:
                         other_up_primaries = len([x for x in up_primaries if x != name])
                         if other_up_primaries >= 1:
@@ -340,6 +399,8 @@ def main() -> int:
                 'trippedByWatchdog': bool(nst.get('tripped_by_watchdog')),
                 'recoverPasses': int(nst.get('recover_passes', 0)),
             }
+            if n['endpoint'] in evidence:
+                entry['proxyMinimumMbps'] = evidence[n['endpoint']][1]
             if probe is not None:
                 entry['probe'] = probe
             if retry_probe is not None:
@@ -429,6 +490,11 @@ def main() -> int:
 
             if use_backups and best_bk is not None:
                 current = active_entry if started_on_backup else None
+                if current is None:
+                    preferred = initial_backup(usable_backups, best_bk, evidence)
+                    if preferred is not best_bk:
+                        assist['initialPreference'] = preferred['name']
+                        best_bk = preferred
                 chosen_bk, decision = choose_backup(state, current, best_bk, int(time.time()))
                 target = chosen_bk['name']
                 # Bring up the replacement before retiring the incumbent or last primary.
@@ -570,6 +636,7 @@ def main() -> int:
             'upPrimariesAfter': post_primaries,
             'backupDecision': decision,
             'sessionPolicy': 'preserve',
+            'proxyAssist': assist,
             'upBackups': up_backups,
             'nodes': results,
         }
@@ -588,6 +655,7 @@ def main() -> int:
             'upPrimariesAfter': post_primaries,
             'backupDecision': decision,
             'sessionPolicy': 'preserve',
+            'proxyAssist': assist,
             'pureMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('pureMbps') for r in results},
             'apparentMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('apparentMbps') for r in results},
             'ttfbSec': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('ttfbSec') for r in results},

@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from test_pipeline import load
+from test_pipeline import load, manifest
 
 
 class Echo(socketserver.BaseRequestHandler):
@@ -86,7 +86,7 @@ backend cloudflare_nodes
                 speeds = dict(zip(ports.values(), (primary, first, second)))
 
                 def probe(ip, port):
-                    return dict(httpCode=200, sizeBytes=4000000, ttfbSec=.2,
+                    return dict(rc=0, httpCode=200, sizeBytes=4000000, ttfbSec=.2,
                                 pureSpeedBps=speeds[port] * 125000, pureMbps=speeds[port])
 
                 w.probe_node = probe
@@ -96,7 +96,21 @@ backend cloudflare_nodes
 
             old = connect()
             check(old, "cf01")
-            self.assertEqual(step(8, 40, 25)["active"], "cfbk01")
+            # Only the primary and first backup have recent proxy proofs.
+            data = manifest()
+            proofs = data["nodes"][:2]
+            for node, name in zip(proofs, ("cf01", "cfbk01")):
+                node["endpoint"] = f"127.0.0.1:{ports[name]}"
+            w.STATUS_FILE.write_text(json.dumps(dict(
+                ok=True, sourceOK=True, sourceGeneratedAt=data["generatedAt"], selected=proofs)))
+            self.assertEqual(step(15, 38, 40)["reason"], "primary")
+            report = json.loads(w.REPORT_FILE.read_text())
+            self.assertEqual(report["proxyAssist"]["grace"], ["cf01"])
+            check(connect(), "cf01")
+            # The same proof cannot defer twice. A 5% direct gap is a near tie.
+            self.assertEqual(step(15, 38, 40)["active"], "cfbk01")
+            report = json.loads(w.REPORT_FILE.read_text())
+            self.assertEqual(report["proxyAssist"]["initialPreference"], "cfbk01")
             a = connect()
             check(a, "cfbk01")
             check(old, "cf01")
