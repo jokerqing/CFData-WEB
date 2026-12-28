@@ -124,7 +124,8 @@ def export(runtime, trial=False):
 
     if trial:
         from cf_trial_export import trial_pool
-        value['nodes'] = trial_pool(enriched, hk_reserve(runtime, value), is_cf_official)
+        value['nodes'] = trial_pool(enriched, hk_reserve(runtime, value), is_cf_official,
+                                    expand=trial == "sustain")
         return json.dumps(value, separators=(',', ':')).encode()
 
     revproxy = [n for n in enriched if not is_cf_official(n.get('endpoint', ''))]

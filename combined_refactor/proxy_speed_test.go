@@ -233,3 +233,38 @@ func TestTrialDeadlineAndTelemetry(t *testing.T) {
 		t.Fatal("invalid partial measurement")
 	}
 }
+
+func TestSustainedDownload(t *testing.T) {
+	for _, size := range []int64{100_000_000, 200_000_000} {
+		if runRangeProbe(strings.NewReader("127.0.0.1:443"), &strings.Builder{}, size) {
+			t.Fatal("unexpected regular mode")
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", size-1) || r.Header.Get("Accept-Encoding") != "identity" {
+				t.Error("range request")
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/300000000", size-1))
+			if r.URL.Path == "/bad" {
+				w.Header().Set("Content-Encoding", "gzip")
+			}
+			w.WriteHeader(206)
+			if r.URL.Path == "/bad" {
+				return
+			}
+			chunk := make([]byte, 1_000_000)
+			for n := int64(0); n < size; n += int64(len(chunk)) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		}))
+		row, err := downloadProxyRange(context.Background(), srv.Client(), srv.URL, size)
+		if err != nil || row.Bytes != size || !(0 < row.ttfb && row.ttfb < row.midpoint && row.midpoint < row.Seconds) || row.Mbps <= 0 {
+			t.Fatal(row, err)
+		}
+		if _, err = downloadProxyRange(context.Background(), srv.Client(), srv.URL+"/bad", size); err == nil {
+			t.Fatal("compressed data accepted")
+		}
+		srv.Close()
+	}
+}

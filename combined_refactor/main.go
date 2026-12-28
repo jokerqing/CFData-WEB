@@ -140,12 +140,12 @@ func hasNoColorArg() bool {
 }
 
 func main() {
-	if len(os.Args) == 2 && (os.Args[1] == "--trial-10" || os.Args[1] == "--trial-50") {
-		size := int64(10_000_000)
-		if os.Args[1] == "--trial-50" {
-			size = proxySpeedBytes
-		}
-		if !runProbe(os.Stdin, os.Stdout, size, true) {
+	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "--trial-") {
+		size, ok := map[string]int64{
+			"--trial-10": 10_000_000, "--trial-50": proxySpeedBytes,
+			"--trial-100": 100_000_000, "--trial-200": 200_000_000,
+		}[os.Args[1]]
+		if !ok || !runProbe(os.Stdin, os.Stdout, size, true) {
 			os.Exit(1)
 		}
 		return

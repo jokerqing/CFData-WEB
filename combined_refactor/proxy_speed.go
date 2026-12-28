@@ -24,6 +24,7 @@ import (
 )
 
 const googleProxySpeedURL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+const sustainedURL = "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
 const proxySpeedBytes int64 = 50_000_000
 const proxySpeedRounds = 3
 const proxySpeedMinimumMbps = 20.0
@@ -33,12 +34,13 @@ type proxySpeedConfig struct {
 	URI     string `json:"uri"`
 }
 type proxySpeedRound struct {
-	ttfb    float64
-	failure string
-	Status  int     `json:"status"`
-	Bytes   int64   `json:"bytes"`
-	Seconds float64 `json:"seconds"`
-	Mbps    float64 `json:"mbps"`
+	ttfb     float64
+	midpoint float64
+	failure  string
+	Status   int     `json:"status"`
+	Bytes    int64   `json:"bytes"`
+	Seconds  float64 `json:"seconds"`
+	Mbps     float64 `json:"mbps"`
 }
 type proxySpeedProof struct {
 	Endpoint              string            `json:"endpoint"`
@@ -127,7 +129,25 @@ func downloadProxyRange(ctx context.Context, client *http.Client, target string,
 	if response.StatusCode != http.StatusPartialContent || !strings.HasPrefix(response.Header.Get("Content-Range"), fmt.Sprintf("bytes 0-%d/", size-1)) {
 		return row, errors.New("测速文件没有返回完整指定范围")
 	}
-	row.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, size+1))
+	if size == 100_000_000 || size == 200_000_000 {
+		// One response, one clock. Never join ranges or time a second connection.
+		encoding := response.Header.Get("Content-Encoding")
+		total, parseErr := strconv.ParseInt(strings.TrimPrefix(response.Header.Get("Content-Range"),
+			fmt.Sprintf("bytes 0-%d/", size-1)), 10, 64)
+		if parseErr != nil || total < 200_000_000 || (encoding != "" && !strings.EqualFold(encoding, "identity")) ||
+			(response.ContentLength >= 0 && response.ContentLength != size) {
+			return row, errors.New("invalid sustained range")
+		}
+		row.Bytes, err = io.CopyN(io.Discard, response.Body, size/2)
+		row.midpoint = time.Since(start).Seconds()
+		if err == nil {
+			var tail int64
+			tail, err = io.Copy(io.Discard, io.LimitReader(response.Body, size/2+1))
+			row.Bytes += tail
+		}
+	} else {
+		row.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, size+1))
+	}
 	row.Seconds = time.Since(start).Seconds()
 	if err != nil || row.Bytes != size {
 		return row, errors.New("测速文件下载不完整")
@@ -161,6 +181,10 @@ func runProxyDownloads(ctx context.Context, ip string, port int, target string, 
 	parsed, err := url.Parse(target)
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "dl.google.com" || parsed.Path != "/linux/direct/google-chrome-stable_current_amd64.deb" {
 		return 0, "真实代理测速需要使用配置的 Google 文件地址", true
+	}
+	if short != nil && (size == 100_000_000 || size == 200_000_000) {
+		// Same TLS host. The regular object is too small for a 200 MB range.
+		target = sustainedURL
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -368,7 +392,12 @@ func runChallengeProbe(input io.Reader, output io.Writer) bool {
 
 // The 50 MB trial has a 20 Mbps deadline. Small checks retain their original budgets.
 func probeTimeout(size int64) time.Duration {
-	if size == proxySpeedBytes {
+	switch size {
+	case 200_000_000:
+		return 40 * time.Second
+	case 100_000_000:
+		return 25 * time.Second
+	case proxySpeedBytes:
 		return 20 * time.Second
 	}
 	return time.Duration(size) * 8 * time.Second / 10_000_000
@@ -379,7 +408,7 @@ func runRangeProbe(input io.Reader, output io.Writer, size int64) bool {
 }
 
 func runProbe(input io.Reader, output io.Writer, size int64, trial bool) bool {
-	if size != 10_000_000 && !(trial && size == proxySpeedBytes) && !(!trial && size == 20_000_000) {
+	if size != 10_000_000 && !(trial && (size == proxySpeedBytes || size == 100_000_000 || size == 200_000_000)) && !(!trial && size == 20_000_000) {
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(input, 65))
@@ -402,9 +431,10 @@ func runProbe(input io.Reader, output io.Writer, size int64, trial bool) bool {
 	if trial {
 		return json.NewEncoder(output).Encode(struct {
 			proxySpeedRound
-			TTFB    float64 `json:"ttfb"`
-			Failure string  `json:"failure"`
-		}{row, row.ttfb, row.failure}) == nil
+			TTFB     float64 `json:"ttfb"`
+			Midpoint float64 `json:"midpoint,omitempty"`
+			Failure  string  `json:"failure"`
+		}{row, row.ttfb, row.midpoint, row.failure}) == nil
 	}
 	if row.failure != "" {
 		row = proxySpeedRound{}

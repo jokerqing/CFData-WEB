@@ -43,7 +43,7 @@ def fetch(command):
                            '-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=5',
                            '-o','UserKnownHostsFile=/etc/cf-haproxy/source_known_hosts',
                            '-o','LogLevel=ERROR',target,command],
-                          capture_output=True, timeout=34, check=True)
+                          capture_output=True, timeout=56 if command.startswith("cf-trial-long ") else 34, check=True)
     if not 0 < len(proc.stdout) <= 40000:
         raise ValueError('unexpected trial response')
     response = json.loads(proc.stdout)
@@ -60,7 +60,7 @@ def validated(row, size):
     elapsed = row['seconds']
     status, received = row['status'], row['bytes']
     first = row.get('ttfb')
-    if not 0 <= elapsed <= 26 or not 0 <= received <= size*1_000_000+1:
+    if not 0 <= elapsed <= (46 if size >= 100 else 26) or not 0 <= received <= size*1_000_000+1:
         raise ValueError('invalid probe counters')
     if first is not None and not 0 <= first <= elapsed:
         raise ValueError('invalid first byte')
@@ -69,17 +69,23 @@ def validated(row, size):
         if row['failure'] not in ('http','range_or_body','timeout','connect'):
             raise ValueError('invalid failure')
         return dict(sample, outcome='failed', reason=row['failure'])
-    if (status != 206 or received != size*1_000_000 or not 0 < elapsed <= {10:8,50:20}[size]
+    if (status != 206 or received != size*1_000_000 or not 0 < elapsed <= {10:8,50:20,100:25,200:40}[size]
             or not math.isclose(8*size/elapsed, row['mbps'], rel_tol=1e-6)):
         raise ValueError('invalid download evidence')
+    if size >= 100:
+        mid = row['midpoint']
+        if first is None or not 0 < first < mid < elapsed:
+            raise ValueError('invalid sustained timing')
+        sample.update(midpoint=mid, bodyMbps=8*size/(elapsed-first), tailMbps=4*size/(elapsed-mid))
     return dict(sample, outcome='ok', mbps=8*size/elapsed)
 
 
-def measure(gen, ep, size):
+def measure(gen, ep, size, sustained=False):
     digest = hashlib.sha256(ep.encode()).hexdigest()
     nonce = secrets.token_hex(16)
     now = int(time.time())
-    data = fetch(f'cf-trial-check {gen} {size} {digest} {nonce}')
+    verb = 'cf-trial-long' if sustained else 'cf-trial-check'
+    data = fetch(f'{verb} {gen} {size} {digest} {nonce}')
     if (data['generation'], data['digest'], data['nonce'], data['size']) != (gen, digest, nonce, size):
         raise ValueError('wrong trial binding')
     if data.get('busy'):
@@ -400,6 +406,9 @@ if __name__ == '__main__':
     try:
         run()
         write_summary()
+        if os.environ.get('CF_SUSTAIN_START'):
+            import cf_sustain
+            cf_sustain.run(sys.modules[__name__], int(os.environ['CF_SUSTAIN_START']))
     except Exception as exc:
         print('Trial deferred:',type(exc).__name__,file=sys.stderr)
         sys.exit(1)
