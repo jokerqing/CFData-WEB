@@ -214,3 +214,22 @@ func TestCandidateBudget(t *testing.T) {
 		t.Fatal("unexpected probe size")
 	}
 }
+
+func TestTrialDeadlineAndTelemetry(t *testing.T) {
+	if probeTimeout(proxySpeedBytes) != 20*time.Second || probeTimeout(20_000_000) != 16*time.Second || probeTimeout(10_000_000) != 8*time.Second {
+		t.Fatal("probe budget changed")
+	}
+	if runRangeProbe(strings.NewReader("127.0.0.1:443"), &strings.Builder{}, proxySpeedBytes) {
+		t.Fatal("legacy probe accepted trial size")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-49999999/60000000")
+		w.WriteHeader(206)
+		w.Write([]byte("partial"))
+	}))
+	defer srv.Close()
+	row, err := downloadProxyRange(context.Background(), srv.Client(), srv.URL, proxySpeedBytes)
+	if err == nil || row.Mbps != 0 || row.ttfb <= 0 || row.ttfb > row.Seconds || row.Bytes != 7 {
+		t.Fatal("invalid partial measurement")
+	}
+}

@@ -99,7 +99,7 @@ def hk_reserve(runtime, manifest):
     return []
 
 
-def export(runtime):
+def export(runtime, trial=False):
     path = runtime / 'cfdata-proxy-quality.json'
     with path.open('rb') as f:
         data = f.read(500001)
@@ -121,6 +121,11 @@ def export(runtime):
         node['country'] = country
         node['regionGroup'] = rgroup
         enriched.append(node)
+
+    if trial:
+        from cf_trial_export import trial_pool
+        value['nodes'] = trial_pool(enriched, hk_reserve(runtime, value), is_cf_official)
+        return json.dumps(value, separators=(',', ':')).encode()
 
     revproxy = [n for n in enriched if not is_cf_official(n.get('endpoint', ''))]
     official = [n for n in enriched if is_cf_official(n.get('endpoint', ''))]
@@ -156,6 +161,9 @@ def export(runtime):
 def dispatch(runtime, command, published=None):
     if command in ('', 'cfdata-export'):
         return published() if published else export(runtime)
+    if command.startswith('cf-trial-'):
+        from cf_trial_export import dispatch_trial
+        return dispatch_trial(runtime, command, export)
     match = re.fullmatch(r'cf-proxy-check ([0-9]{1,12}) ([0-9a-f]{64}) ([0-9a-f]{32})', command)
     if not match:
         raise ValueError('unknown command')

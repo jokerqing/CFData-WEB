@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +33,8 @@ type proxySpeedConfig struct {
 	URI     string `json:"uri"`
 }
 type proxySpeedRound struct {
+	ttfb    float64
+	failure string
 	Status  int     `json:"status"`
 	Bytes   int64   `json:"bytes"`
 	Seconds float64 `json:"seconds"`
@@ -110,7 +114,11 @@ func downloadProxyRange(ctx context.Context, client *http.Client, target string,
 		defer cancel()
 		req = req.WithContext(roundCtx)
 	}
-	response, err := client.Do(req)
+	var first atomic.Int64
+	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.CompareAndSwap(0, time.Since(start).Nanoseconds()) }}
+	response, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	row.Seconds = time.Since(start).Seconds()
+	row.ttfb = float64(first.Load()) / 1e9
 	if err != nil {
 		return row, fmt.Errorf("真实代理下载连接失败或超时: %v", err)
 	}
@@ -202,10 +210,19 @@ func runProxyDownloads(ctx context.Context, ip string, port int, target string, 
 		roundCtx, stop := context.WithTimeout(ctx, probeTimeout(size))
 		defer stop()
 		row, downloadErr := downloadProxyRange(roundCtx, client, target, size)
-		if downloadErr == nil {
-			*short = row
+		if downloadErr != nil {
+			switch {
+			case errors.Is(roundCtx.Err(), context.DeadlineExceeded), os.IsTimeout(downloadErr), row.Seconds >= client.Timeout.Seconds():
+				row.failure = "timeout"
+			case row.Status == 0:
+				row.failure = "connect"
+			case row.Status != 206:
+				row.failure = "http"
+			default:
+				row.failure = "range_or_body"
+			}
 		}
-		// An empty round means the transfer failed after Xray became ready.
+		*short = row
 		return 0, "", true
 	}
 	proof := proxySpeedProof{Endpoint: net.JoinHostPort(ip, strconv.Itoa(port)), MinimumMbps: 1e9}
@@ -349,13 +366,20 @@ func runChallengeProbe(input io.Reader, output io.Writer) bool {
 	return runRangeProbe(input, output, 10_000_000)
 }
 
-// Give both sizes the same minimum transfer budget of 10 Mbps.
+// The 50 MB trial has a 20 Mbps deadline. Small checks retain their original budgets.
 func probeTimeout(size int64) time.Duration {
+	if size == proxySpeedBytes {
+		return 20 * time.Second
+	}
 	return time.Duration(size) * 8 * time.Second / 10_000_000
 }
 
 func runRangeProbe(input io.Reader, output io.Writer, size int64) bool {
-	if size != 10_000_000 && size != 20_000_000 {
+	return runProbe(input, output, size, false)
+}
+
+func runProbe(input io.Reader, output io.Writer, size int64, trial bool) bool {
+	if size != 10_000_000 && !(trial && size == proxySpeedBytes) && !(!trial && size == 20_000_000) {
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(input, 65))
@@ -372,5 +396,18 @@ func runRangeProbe(input io.Reader, output io.Writer, size int64) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second+probeTimeout(size))
 	defer cancel()
 	_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
-	return enabled && failure == "" && json.NewEncoder(output).Encode(row) == nil
+	if !enabled || failure != "" {
+		return false
+	}
+	if trial {
+		return json.NewEncoder(output).Encode(struct {
+			proxySpeedRound
+			TTFB    float64 `json:"ttfb"`
+			Failure string  `json:"failure"`
+		}{row, row.ttfb, row.failure}) == nil
+	}
+	if row.failure != "" {
+		row = proxySpeedRound{}
+	}
+	return json.NewEncoder(output).Encode(row) == nil
 }

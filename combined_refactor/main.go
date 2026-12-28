@@ -140,6 +140,16 @@ func hasNoColorArg() bool {
 }
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "--trial-10" || os.Args[1] == "--trial-50") {
+		size := int64(10_000_000)
+		if os.Args[1] == "--trial-50" {
+			size = proxySpeedBytes
+		}
+		if !runProbe(os.Stdin, os.Stdout, size, true) {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--candidate-probe" {
 		if !runRangeProbe(os.Stdin, os.Stdout, 20_000_000) {
 			os.Exit(1)

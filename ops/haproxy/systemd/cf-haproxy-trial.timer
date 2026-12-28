@@ -1,0 +1,10 @@
+[Unit]
+Description=Three local peak windows for the comparison worker
+
+[Timer]
+OnCalendar=*-*-* 19..22:*:22 Asia/Shanghai
+AccuracySec=1s
+Unit=cf-haproxy-trial.service
+
+[Install]
+WantedBy=timers.target

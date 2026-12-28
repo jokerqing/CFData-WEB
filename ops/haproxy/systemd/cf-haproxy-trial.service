@@ -1,0 +1,16 @@
+[Unit]
+Description=Compare peak proxy candidates without publishing changes
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/cf-haproxy/update.env
+EnvironmentFile=/etc/cf-haproxy/peak-trial.env
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/cf_peak_trial.py
+TimeoutStartSec=6min
+Nice=10
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cf-haproxy/trial
+PrivateTmp=true
