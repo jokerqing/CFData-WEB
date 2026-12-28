@@ -183,3 +183,26 @@ class Trial(unittest.TestCase):
         self.assertEqual(stats['replacement']['changePct'],50)
         s['follow']['c']['startedAt']=240
         self.assertNotIn('changePct',trial.comparison(s)['replacement'])
+
+    def test_oneshot_busy_and_pending_start(self):
+        with patch.object(source.subprocess, 'check_output', return_value='inactive\n\nactivating\n'):
+            self.assertTrue(source.running())
+        with patch.object(source.subprocess, 'check_output', return_value='inactive\n\ninactive\n'):
+            self.assertFalse(source.running())
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'cfdata-schedule.json').write_text(json.dumps(dict(times=['20:10'])))
+            event = datetime(2026,2,1,20,10).timestamp()
+            self.assertTrue(source.near_scan(root,event-720-12))
+            self.assertTrue(source.near_scan(root,event-15))
+            self.assertFalse(source.near_scan(root,event-100))
+
+    def test_overlap_cannot_confirm_speed_or_improvement(self):
+        sample = dict(ok(112), startedAt=101, overlap=True)
+        s = dict(old=['a'],new=['b'],follow={'a':dict(ok(60),startedAt=100),'b':sample})
+        c = trial.comparison(s)
+        self.assertFalse(c['independent'])
+        self.assertEqual(c['new']['overlap'],1)
+        self.assertIsNone(c['new']['medianMbps'])
+        self.assertNotIn('changePct',c['replacement'])
+        self.assertEqual(trial.grade(ok(106),sample),'unconfirmed')

@@ -62,9 +62,34 @@ def production(gen):
     return [], {}
 
 
+def running():
+    # Type=oneshot remains 'activating' for the whole download.
+    output = subprocess.check_output(
+        ['systemctl','show','--value','-p','ActiveState',
+         'cfdata-retest.service','cfdata-hk-watch.service'], text=True, timeout=3)
+    states = output.split()
+    return len(states) != 2 or any(x not in ('inactive','failed') for x in states)
+
+
+def near_scan(runtime, now):
+    # The HK timer currently leads the scheduled scan by twelve minutes.
+    plan = json.loads((runtime/'cfdata-schedule.json').read_bytes())
+    for stamp in plan['times']:
+        hour, minute = map(int,stamp.split(':'))
+        start = time.mktime(time.localtime(now)[:3]+(hour,minute,0,0,0,-1))
+        if any(0 <= event-now <= 32 for event in (start-720,start)):
+            return True
+    return False
+
+
+def hk_epoch():
+    return subprocess.check_output(['systemctl','show','--value',
+                                    '-p','ExecMainStartTimestampMonotonic',
+                                    'cfdata-hk-watch.service'],text=True,timeout=3).strip()
+
+
 def busy(runtime, gen):
-    if subprocess.run(['systemctl','is-active','--quiet','cfdata-retest.service',
-                       'cfdata-hk-watch.service']).returncode == 0:
+    if running() or near_scan(runtime,time.time()):
         return True
     # A new scheduled scan can start before its replacement manifest is ready.
     for path in runtime.glob('cfdata-nsb-*.txt'):
@@ -108,9 +133,13 @@ def dispatch_trial(runtime, command, export):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if busy(runtime, gen):
             return json.dumps(dict(reply, busy=True)).encode()
+        epoch = hk_epoch()
         started = int(time.time())
         result = subprocess.run(['docker','exec','-i','--user','65532:65532','cfdata',
                                  '/app/cfdata-trial','--trial-'+size],
                                 input=ep.encode(), capture_output=True, timeout=27)
         row = json.loads(result.stdout) if not result.returncode else None
-        return json.dumps(dict(reply, startedAt=started, checkedAt=int(time.time()), row=row)).encode()
+        end = int(time.time())
+        overlap = epoch != hk_epoch() or running()
+        return json.dumps(dict(reply, startedAt=started, checkedAt=end,
+                               overlap=overlap, row=row)).encode()

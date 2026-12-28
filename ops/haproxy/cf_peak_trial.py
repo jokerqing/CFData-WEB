@@ -86,7 +86,10 @@ def measure(gen, ep, size):
         return None
     if not now-5 <= data['startedAt'] <= data['checkedAt'] <= time.time()+5:
         raise ValueError('expired trial response')
-    return dict(validated(data['row'], size), startedAt=data['startedAt'], checkedAt=data['checkedAt'])
+    row = dict(validated(data['row'], size), startedAt=data['startedAt'], checkedAt=data['checkedAt'])
+    if data.get('overlap'):
+        row.update(overlap=True, outcome='overlap')
+    return row
 
 
 def read_history(nodes, gen, now):
@@ -175,6 +178,10 @@ def select(state, up, offline):
 
 def grade(first, repeat):
     # Statistics only. No grades are consulted by select().
+    if first.get('overlap'):
+        return 'missing'
+    if repeat.get('overlap'):
+        repeat = {}
     if first.get('outcome') != 'ok':
         return 'missing' if first.get('outcome') != 'failed' else 'D'
     v = first['mbps']
@@ -193,10 +200,11 @@ def comparison(state):
     for arm in ('old','new'):
         eps = state[arm]
         rows = [state['follow'].get(ep,{}) for ep in eps]
-        speeds = [r['mbps'] for r in rows if r.get('outcome')=='ok']
+        speeds = [r['mbps'] for r in rows if r.get('outcome')=='ok' and not r.get('overlap')]
         failed = sum(r.get('outcome')=='failed' for r in rows)
-        result[arm] = dict(planned=len(eps), complete=len(speeds), failed=failed,
-                           missing=len(eps)-len(speeds)-failed,
+        overlap = sum(bool(r.get('overlap')) for r in rows)
+        result[arm] = dict(planned=len(eps), complete=len(speeds), failed=failed, overlap=overlap,
+                           missing=len(eps)-len(speeds)-failed-overlap,
                            medianMbps=round(median(speeds),2) if speeds else None,
                            at100=sum(v>=100 for v in speeds), below20=sum(v<20 for v in speeds))
     result['shared'] = len(set(state['old']) & set(state['new']))
@@ -206,7 +214,9 @@ def comparison(state):
     if pair:
         a,b = [state['follow'].get(ep,{}) for ep in pair]
         matched = dict(old=a.get('outcome','missing'), new=b.get('outcome','missing'))
-        if (a.get('outcome')==b.get('outcome')=='ok' and 'startedAt' in a and 'startedAt' in b
+        if a.get('overlap') or b.get('overlap'):
+            matched['excluded'] = 'overlap'
+        elif (a.get('outcome')==b.get('outcome')=='ok' and 'startedAt' in a and 'startedAt' in b
                 and abs(a['startedAt']-b['startedAt'])<=120):
             matched.update(oldMbps=round(a['mbps'],2), newMbps=round(b['mbps'],2),
                            changePct=round(100*(b['mbps']/a['mbps']-1),2))
@@ -214,7 +224,7 @@ def comparison(state):
     times = [r['startedAt'] for r in state['follow'].values() if 'startedAt' in r]
     result['spanSec'] = max(times)-min(times) if times else None
     result['independent'] = bool(state['old'] and state['new'] and set(state['old'])!=set(state['new'])
-                                 and not any(result[k]['missing'] for k in ('old','new'))
+                                 and not any(result[k]['missing'] or result[k]['overlap'] for k in ('old','new'))
                                  and times and result['spanSec'] <= 300)
     return result
 
