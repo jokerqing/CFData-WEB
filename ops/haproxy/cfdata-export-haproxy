@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import ipaddress, json, math, sys, time
+import fcntl, hashlib, os, re, subprocess
 from pathlib import Path
 
 APAC_COUNTRIES = {'HK', 'SG', 'JP', 'KR', 'TW', 'MO', 'MY', 'TH', 'VN', 'PH', 'ID', 'AU', 'NZ', 'IN'}
@@ -152,9 +153,36 @@ def export(runtime):
     return out
 
 
+def dispatch(runtime, command):
+    if command in ('', 'cfdata-export'):
+        return export(runtime)
+    match = re.fullmatch(r'cf-proxy-check ([0-9]{1,12}) ([0-9a-f]{64}) ([0-9a-f]{32})', command)
+    if not match:
+        raise ValueError('unknown command')
+    generation, digest, nonce = match.groups()
+    with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = json.loads(export(runtime))
+        if int(generation) != current['generatedAt']:
+            raise ValueError('generation changed')
+        ep = next(n['endpoint'] for n in current['nodes']
+                  if hashlib.sha256(n['endpoint'].encode()).hexdigest() == digest)
+        ip, port = ep.split(':')
+        addr = ipaddress.IPv4Address(ip)
+        if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
+            raise ValueError('invalid destination')
+        result = subprocess.run(
+            ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
+             '/app/cfdata-challenge', '--challenge-probe'],
+            input=ep.encode(), capture_output=True, timeout=14, check=True)
+        row = json.loads(result.stdout)
+        return json.dumps(dict(generation=int(generation), digest=digest, nonce=nonce,
+                               checkedAt=int(time.time()), row=row)).encode()
+
+
 if __name__ == '__main__':
     try:
-        sys.stdout.buffer.write(export(Path('/opt/cfdata/runtime')) + b'\n')
+        sys.stdout.buffer.write(dispatch(Path('/opt/cfdata/runtime'), os.environ.get('SSH_ORIGINAL_COMMAND', '')) + b'\n')
     except Exception:
         print('CFData proxy export unavailable', file=sys.stderr)
         sys.exit(1)

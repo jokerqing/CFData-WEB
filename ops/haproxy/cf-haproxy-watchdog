@@ -15,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 import cf_stability
+import cf_challenge
 
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
@@ -132,7 +133,7 @@ def probe_node(ip: str, port: int) -> dict:
         'curl', '-4',
         '--resolve', f'speed.cloudflare.com:{port}:{ip}',
         '-o', '/dev/null', '-sS',
-        '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total}',
+        '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total} %header{cf-mitigated}',
         '--connect-timeout', '3',
         '--max-time', '8',
         url,
@@ -140,7 +141,7 @@ def probe_node(ip: str, port: int) -> dict:
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
     parts = p.stdout.strip().split()
     code, app_bps, size_bytes, ttfb_sec, total_sec = 0, 0.0, 0, 0.0, 0.0
-    if len(parts) == 5:
+    if len(parts) >= 5:
         try:
             code = int(parts[0])
             app_bps = float(parts[1])
@@ -157,6 +158,7 @@ def probe_node(ip: str, port: int) -> dict:
     return {
         'rc': p.returncode,
         'httpCode': code,
+        'challenge': p.returncode == 0 and code == 403 and parts[5:] == ['challenge'],
         'pureSpeedBps': round(pure_bps, 1),
         'pureMbps': round(pure_bps * 8.0 / 1e6, 2),
         'apparentMbps': round(app_bps * 8.0 / 1e6, 2),
@@ -167,7 +169,17 @@ def probe_node(ip: str, port: int) -> dict:
     }
 
 
+def measured(node, status):
+    probe = probe_node(node['ip'], node['port'])
+    if cf_challenge.fallback(probe):
+        probe['challengeCheck'] = cf_challenge.measure(status, node['endpoint'])
+    return probe
+
+
 def is_pass(probe: dict, min_speed: float) -> bool:
+    check = cf_challenge.fallback(probe)
+    if check:
+        return check['outcome'] in ('fast', 'usable') and check['mbps'] * 125000 >= min_speed
     return (
         probe is not None
         and probe['httpCode'] == 200
@@ -178,6 +190,10 @@ def is_pass(probe: dict, min_speed: float) -> bool:
 
 
 def is_usable(probe: dict) -> bool:
+    check = cf_challenge.fallback(probe)
+    if check:
+        # Complete slow transfers still participate in last-resort selection and dwell.
+        return check['outcome'] in ('fast', 'usable', 'slow')
     return (
         probe is not None
         and probe['httpCode'] == 200
@@ -190,6 +206,9 @@ def probe_speed(entry: dict) -> float:
     p = entry.get('retryProbe') or entry.get('probe')
     if not p:
         return 0.0
+    check = cf_challenge.fallback(p)
+    if check:
+        return check.get('mbps', 0) * 125000
     return float(p.get('pureSpeedBps') or 0.0)
 
 
@@ -238,7 +257,7 @@ def proxy_grace(nst, proof, first, second):
     """Allow one extra evaluation per fresh proof, only for moderate slowdowns."""
     if not proof or nst.get('proxyGraceAt') == proof[0]:
         return False
-    if not all(p and p.get('rc') == 0 and is_usable(p) and p['sizeBytes'] >= MIN_BYTES
+    if not all(p and p.get('httpCode') == 200 and p.get('rc') == 0 and is_usable(p) and p['sizeBytes'] >= MIN_BYTES
                and EMERGENCY_BPS <= p['pureSpeedBps'] < TRIP_MIN_SPEED
                for p in (first, second)):
         return False
@@ -352,13 +371,13 @@ def main() -> int:
             retry_probe = None
 
             if st_before.startswith('UP'):
-                probe = probe_node(ip, port)
+                probe = measured(n, status)
                 if is_pass(probe, TRIP_MIN_SPEED):
                     nst['tripped_by_watchdog'] = False
                     nst['recover_passes'] = 0
                 else:
                     time.sleep(2)
-                    retry_probe = probe_node(ip, port)
+                    retry_probe = measured(n, status)
                     if is_pass(retry_probe, TRIP_MIN_SPEED):
                         nst['tripped_by_watchdog'] = False
                         nst['recover_passes'] = 0
@@ -378,7 +397,7 @@ def main() -> int:
                             last_primary_candidate = n
                             action = 'pending_backup_compare'
             elif st_before.startswith('MAINT') and nst.get('tripped_by_watchdog'):
-                probe = probe_node(ip, port)
+                probe = measured(n, status)
                 if is_pass(probe, RECOVER_MIN_SPEED):
                     nst['recover_passes'] = int(nst.get('recover_passes', 0)) + 1
                     if nst['recover_passes'] >= RECOVER_STREAK:
@@ -452,7 +471,7 @@ def main() -> int:
                     nodes_state[bname] = bnst
                 # A fast probe cannot make a DOWN or operator-disabled server eligible.
                 managed = bst.startswith('MAINT') and bnst['tripped_by_watchdog']
-                bprobe = probe_node(b['ip'], b['port']) if bst.startswith('UP') or managed else None
+                bprobe = measured(b, status) if bst.startswith('UP') or managed else None
                 backup_results.append({
                     'name': bname,
                     'endpoint': b['endpoint'],
@@ -466,14 +485,14 @@ def main() -> int:
             best_pri = max(usable_primaries, key=probe_speed) if usable_primaries else None
 
             usable_backups = [r for r in backup_results if is_usable(r.get('probe'))]
-            best_bk = max(usable_backups, key=lambda r: float(r['probe']['pureSpeedBps'])) if usable_backups else None
+            best_bk = max(usable_backups, key=probe_speed) if usable_backups else None
 
             active_entry = next((r for r in backup_results if r['statusBefore'].startswith('UP')), None)
             decision = {'reason': 'no_usable_backup',
                         'previous': active_entry['name'] if active_entry and started_on_backup else None}
             use_backups = False
             if best_bk is not None:
-                best_bk_speed = float(best_bk['probe']['pureSpeedBps'])
+                best_bk_speed = probe_speed(best_bk)
                 best_pri_speed = probe_speed(best_pri) if best_pri is not None else 0.0
                 if (last_primary_candidate is None and is_usable((active_entry or {}).get('probe'))
                         and probe_speed(active_entry) >= EMERGENCY_BPS):
@@ -537,7 +556,7 @@ def main() -> int:
                         is_before = idx < chosen_idx
                         is_slow_or_unusable = (
                             not is_usable(b_entry.get('probe'))
-                            or float(b_entry['probe']['pureSpeedBps']) < chosen_bk_speed * 0.85
+                            or probe_speed(b_entry) < chosen_bk_speed * 0.85
                         )
                         if (is_before or is_slow_or_unusable) and b_entry['statusBefore'].startswith('UP'):
                             set_state(bname, 'maint')
@@ -624,6 +643,18 @@ def main() -> int:
             history_ok = False
             print('Cannot persist watchdog history', file=sys.stderr)
 
+        # Keep raw direct timings in the report. Never present the HTML as throughput.
+        checks = {}
+        for entry in results + backup_results:
+            probe = entry.get('retryProbe') or entry.get('probe')
+            check = cf_challenge.fallback(probe)
+            if check:
+                checks[entry['name']] = check
+
+        def direct_speed(entry):
+            probe = entry.get('retryProbe') or entry.get('probe') or {}
+            return None if cf_challenge.fallback(probe) else probe.get('pureMbps')
+
         report = {
             'schema': 1,
             'ok': True,
@@ -637,6 +668,7 @@ def main() -> int:
             'backupDecision': decision,
             'sessionPolicy': 'preserve',
             'proxyAssist': assist,
+            'challengeChecks': checks,
             'upBackups': up_backups,
             'nodes': results,
         }
@@ -656,13 +688,14 @@ def main() -> int:
             'backupDecision': decision,
             'sessionPolicy': 'preserve',
             'proxyAssist': assist,
-            'pureMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('pureMbps') for r in results},
+            'challengeChecks': checks,
+            'pureMbps': {r['name']: direct_speed(r) for r in results},
             'apparentMbps': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('apparentMbps') for r in results},
             'ttfbSec': {r['name']: (r.get('retryProbe') or r.get('probe') or {}).get('ttfbSec') for r in results},
         }
         if any(b.get('probe') for b in backup_results):
             summary['activeBackup'] = active_backup_name
-            summary['backupPureMbps'] = {b['name']: b.get('probe', {}).get('pureMbps') for b in backup_results if b.get('probe')}
+            summary['backupPureMbps'] = {b['name']: direct_speed(b) for b in backup_results if b.get('probe')}
         print(json.dumps(summary), flush=True)
         return 0
 

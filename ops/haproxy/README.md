@@ -57,10 +57,11 @@ systemctl list-timers cfdata-hk-watch.timer
 
 ```sh
 install -d -m 700 /etc/cf-haproxy /var/lib/cf-haproxy
-install -m 644 cf_stability.py /usr/local/sbin/
+install -m 644 cf_challenge.py cf_stability.py /usr/local/sbin/
 install -m 755 cf-haproxy-update cf-haproxy-watchdog /usr/local/sbin/
 install -m 644 systemd/cf-haproxy-*.service systemd/cf-haproxy-*.timer /etc/systemd/system/
 install -Dm644 systemd/cf-haproxy-update.service.d/override.conf /etc/systemd/system/cf-haproxy-update.service.d/override.conf
+install -Dm644 systemd/cf-haproxy-watchdog.service.d/override.conf /etc/systemd/system/cf-haproxy-watchdog.service.d/override.conf
 install -m 640 haproxy.cfg.template /etc/haproxy/haproxy.cfg.template
 test -e /etc/cf-haproxy/update.env || install -m 600 update.env.example /etc/cf-haproxy/update.env
 ```
@@ -107,11 +108,22 @@ systemctl enable --now cfdata-push.path
 
 ### 真实代理下载辅助判据
 
-看门狗只读更新器已验证的本地证据，按完整 IP 与端口匹配。以节点实际检查时间计，最多使用 45 分钟。必须是有效代次、完整三次 WS、三轮 HTTP 206、每轮 50,000,000 字节且各自超过 50 Mbps。缺失、超时或证据不一致时按原有直连规则执行。过期证据不因同一代次再次拉取而续期。看门狗本身不启动代理下载。
+常规辅助判据读取更新器已验证的本地证据，按完整 IP 与端口匹配。以节点实际检查时间计，最多使用 45 分钟。必须是有效代次、完整三次 WS、三轮 HTTP 206、每轮 50,000,000 字节且各自超过 50 Mbps。缺失、超时或证据不一致时按原有直连规则执行。过期证据不因同一代次再次拉取而续期。
 
 - 主节点只有在首测和复测均正常返回、满足字节数与首字节要求，且两次纯传输均在 10 至不足 20 Mbps 时，才可凭同一份证据多观察一轮。仅允许一次，记录在节点状态的 `proxyGraceAt`。超时、不可用和低于 10 Mbps 不会获得宽限。
 - 首次从主机切换到备机时，直连至少 20 Mbps 且达到最快可用备机 90% 的候选可以比较代理最低轮速。无合格证据则保持原选择。已在备机模式时不改变驻留、连续胜出、增益和紧急切换逻辑。
 - `watchdog.json` 和日志的 `proxyAssist` 给出新鲜证据数量、获得宽限的主机代号和因代理成绩调整的首次备机。未触发时分别为空数组或 null。应同时复核实际活跃备机和客户端数据。
+
+### HTTP 403 Challenge 的独立复核
+
+仅在 curl 成功返回 HTTP 403 且响应头为 `cf-mitigated: challenge` 时触发。代理端 curl 必须支持 `%header{cf-mitigated}`。普通 403、超时、TLS 失败、HTTP 200 低速和人工停用均沿用原规则。保留直连原始报告，日志中该次直连纯传输速度显示为 null。`challengeChecks` 给出最终复核结果。
+
+测速端将同一版本的 Linux Go 程序另装为 `/opt/cfdata/runtime/cfdata-challenge`，权限 0755。示例使用容器 `cfdata`、映射目录 `/app` 和非特权用户 `65532:65532`。导出器需有执行这条固定容器命令的权限，保留原 SSH 强制命令，禁止开放任意命令执行。代理端安装看门狗的环境文件覆盖项后执行 `systemctl daemon-reload`。密钥、代理配置和待测地址均不写入仓库。
+
+- 只复核当前清单中的同一端点，要求清单 WS 校验通过。校验代次、端点摘要和单次随机数，拒绝超过 5 分钟的响应。每次复测和每轮恢复都重新下载，不能复用定时测速的三轮成绩。
+- 沿用现有真实代理和固定 Google 文件，8 秒内要求 HTTP 206、正确的 Content-Range 和完整 10,000,000 字节。计时包含请求建连，不能与直连纯传输或三轮长下载直接等同。达到 50 Mbps 标记为 fast，达到 20 Mbps 可保留，恢复仍须连续两轮达到 32 Mbps。低于 20 Mbps 沿用复测、停用与最后可用线路保护，完整但慢的备机仍遵守原驻留和紧急切换阈值。
+- 每轮只按最终结果计分。成功写入实际 Mbps，下载失败记零。复核服务不可用或证据无效时不放行，不把测量缺失计为低速或节点停用惩罚，HAProxy 独立健康失败仍计分。`challenge_checks` 与观测同时保留七天。旧的零值不能仅靠速度反推 Challenge。当前代次的权重快照保持固定。
+- 回滚先恢复代理端脚本、模块及服务覆盖项并重新加载 systemd，再恢复导出器、移除独立程序。回滚前保存最新历史库，避免覆盖后续有效观测。
 
 ### 备机切换与长连接
 
@@ -158,7 +170,7 @@ systemctl enable --now cfdata-push.path
 
 19:00–23:00 每两分钟探测一次，每次请求 4 MB。其他时间每五分钟一次，每次请求 6 MB。两种模式共用 3 MB 的正常判定下限。定时器有最多五秒随机延迟，同一服务运行中不会并发启动另一轮。按四个主节点且不发生复测估算，高峰四小时共请求约 1.92 GB，比原五分钟一次、每次 6 MB 多约 768 MB，实际流量还取决于复测及备机探测。
 
-升级时先将 `cf_stability.py` 与两个脚本一起安装，确认 `update.env` 与覆盖文件存在。重新加载 systemd 后执行 `systemctl restart cf-haproxy-watchdog.timer`，再用 `systemctl list-timers 'cf-haproxy-*'` 和 `systemctl show cf-haproxy-watchdog.timer -p TimersCalendar` 核对。回滚时同时恢复原时间列表、定时器和脚本，保留历史库备查。
+升级时先将 `cf_challenge.py`、`cf_stability.py` 与两个脚本一起安装，确认 `update.env` 与覆盖文件存在。重新加载 systemd 后执行 `systemctl restart cf-haproxy-watchdog.timer`，再用 `systemctl list-timers 'cf-haproxy-*'` 和 `systemctl show cf-haproxy-watchdog.timer -p TimersCalendar` 核对。回滚时同时恢复原时间列表、定时器和脚本，保留历史库备查。
 
 ## 离线验证与回滚
 

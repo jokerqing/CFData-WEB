@@ -140,6 +140,12 @@ func hasNoColorArg() bool {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--challenge-probe" {
+		if !runChallengeProbe(os.Stdin, os.Stdout) {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--observe-hkg" {
 		if err := runHKWatch(); err != nil {
 			fmt.Fprintln(os.Stderr, "HK watch failed")

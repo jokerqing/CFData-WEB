@@ -90,18 +90,22 @@ func proxySpeedXrayConfig(cfg proxySpeedConfig, ip string, port, listenPort int)
 }
 
 func downloadProxySpeedRound(ctx context.Context, client *http.Client, target string, minimumMbps ...float64) (proxySpeedRound, error) {
+	return downloadProxyRange(ctx, client, target, proxySpeedBytes, minimumMbps...)
+}
+
+func downloadProxyRange(ctx context.Context, client *http.Client, target string, size int64, minimumMbps ...float64) (proxySpeedRound, error) {
 	row := proxySpeedRound{}
 	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
 	if err != nil {
 		return row, errors.New("测速地址无效")
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", proxySpeedBytes-1))
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
 	req.Header.Set("Accept-Encoding", "identity")
 	start := time.Now()
 	if len(minimumMbps) > 0 && minimumMbps[0] > 0 {
 		// With a fixed byte count, a round cannot recover to the minimum speed
 		// after this elapsed time, even if the remaining bytes arrive instantly.
-		budget := time.Duration(float64(proxySpeedBytes) * 8 / 1e6 / minimumMbps[0] * float64(time.Second))
+		budget := time.Duration(float64(size) * 8 / 1e6 / minimumMbps[0] * float64(time.Second))
 		roundCtx, cancel := context.WithDeadline(ctx, start.Add(budget))
 		defer cancel()
 		req = req.WithContext(roundCtx)
@@ -112,12 +116,12 @@ func downloadProxySpeedRound(ctx context.Context, client *http.Client, target st
 	}
 	defer response.Body.Close()
 	row.Status = response.StatusCode
-	if response.StatusCode != http.StatusPartialContent || !strings.HasPrefix(response.Header.Get("Content-Range"), fmt.Sprintf("bytes 0-%d/", proxySpeedBytes-1)) {
+	if response.StatusCode != http.StatusPartialContent || !strings.HasPrefix(response.Header.Get("Content-Range"), fmt.Sprintf("bytes 0-%d/", size-1)) {
 		return row, errors.New("测速文件没有返回完整指定范围")
 	}
-	row.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, proxySpeedBytes+1))
+	row.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, size+1))
 	row.Seconds = time.Since(start).Seconds()
-	if err != nil || row.Bytes != proxySpeedBytes {
+	if err != nil || row.Bytes != size {
 		return row, errors.New("测速文件下载不完整")
 	}
 	row.Mbps = float64(row.Bytes) * 8 / 1e6 / row.Seconds
@@ -129,6 +133,11 @@ func runProxySpeedTest(ctx context.Context, ip string, port int, target string) 
 }
 
 func runProxySpeedTestWithMinimum(ctx context.Context, ip string, port int, target string, minimumMbps float64) (float64, string, bool) {
+	return runProxyDownloads(ctx, ip, port, target, minimumMbps, nil)
+}
+
+// A short check is independent of the scheduled three-round publication.
+func runProxyDownloads(ctx context.Context, ip string, port int, target string, minimumMbps float64, short *proxySpeedRound) (float64, string, bool) {
 	minimumMbps = max(proxySpeedMinimumMbps, minimumMbps)
 	cfg, enabled, err := loadProxySpeedConfig()
 	if !enabled {
@@ -188,6 +197,16 @@ func runProxySpeedTestWithMinimum(ctx context.Context, ip string, port int, targ
 	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: tlsConfigWithRootCAs(parsed.Hostname()), DisableCompression: true, DisableKeepAlives: true, TLSHandshakeTimeout: 6 * time.Second}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	if short != nil {
+		roundCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+		defer stop()
+		row, downloadErr := downloadProxyRange(roundCtx, client, target, 10_000_000)
+		if downloadErr == nil {
+			*short = row
+		}
+		// An empty round means the transfer failed after Xray became ready.
+		return 0, "", true
+	}
 	proof := proxySpeedProof{Endpoint: net.JoinHostPort(ip, strconv.Itoa(port)), MinimumMbps: 1e9}
 	for i := 0; i < proxySpeedRounds; i++ {
 		row, e := downloadProxySpeedRound(ctx, client, target, minimumMbps)
@@ -322,4 +341,23 @@ func runProxySpeedAlternatives(ctx context.Context, candidates []iptestResult, m
 		}
 	}
 	return chosen, speed, speedErr
+}
+
+// Only accept a single public endpoint on stdin. The exporter checks membership.
+func runChallengeProbe(input io.Reader, output io.Writer) bool {
+	raw, err := io.ReadAll(io.LimitReader(input, 65))
+	if err != nil || len(raw) > 64 {
+		return false
+	}
+	host, service, err := net.SplitHostPort(strings.TrimSpace(string(raw)))
+	ip := net.ParseIP(host)
+	port, portErr := strconv.Atoi(service)
+	if err != nil || portErr != nil || port < 1 || port > 65535 || ip.To4() == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	var row proxySpeedRound
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row)
+	return enabled && failure == "" && json.NewEncoder(output).Encode(row) == nil
 }

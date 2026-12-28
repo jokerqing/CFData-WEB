@@ -6,6 +6,8 @@ import os
 import sqlite3
 from statistics import median
 
+import cf_challenge
+
 WEEK = 7 * 86400
 LOCAL = timezone(timedelta(hours=8))
 
@@ -28,6 +30,9 @@ def database(directory):
                 PRIMARY KEY(endpoint, observed))""")
             db.execute("""CREATE TABLE IF NOT EXISTS snapshot (
                 id INTEGER PRIMARY KEY, generation INTEGER, scores TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS challenge_checks (
+                endpoint TEXT, observed INTEGER, outcome TEXT, checked INTEGER,
+                PRIMARY KEY(endpoint, observed))""")
             yield db
     finally:
         db.close()
@@ -38,6 +43,7 @@ def record(directory, ts, servers, statuses, failures, entries, tripped):
     probes = {row["name"]: row.get("retryProbe") or row.get("probe") for row in entries}
     with database(directory) as db:
         db.execute("DELETE FROM observations WHERE observed < ?", (ts - WEEK,))
+        db.execute("DELETE FROM challenge_checks WHERE observed < ?", (ts - WEEK,))
         for server in servers:
             name, ep = server["name"], server["endpoint"]
             status = statuses.get(name, "")
@@ -45,7 +51,13 @@ def record(directory, ts, servers, statuses, failures, entries, tripped):
             if not status.startswith(("UP", "DOWN")) and not probe:
                 continue  # No observation for operator maintenance or missing stats.
             speed = None
-            if probe:
+            check = cf_challenge.fallback(probe)
+            if check:
+                # A failed download is evidence. A missing measuring service is not.
+                speed = 0 if check["outcome"] == "failed" else check.get("mbps")
+                db.execute("INSERT OR REPLACE INTO challenge_checks VALUES (?,?,?,?)",
+                           (ep, ts, check["outcome"], check.get("checkedAt")))
+            elif probe:
                 speed = probe["pureSpeedBps"] * 8 / 1e6 if probe["httpCode"] == 200 else 0
             count = failures.get(name)
             prior = db.execute("""SELECT failures FROM observations WHERE endpoint = ?
@@ -54,8 +66,9 @@ def record(directory, ts, servers, statuses, failures, entries, tripped):
             # A counter reset (reload) or long absence is not a failed check.
             unhealthy = status.startswith("DOWN") or (
                 count is not None and prior is not None and prior[0] is not None and count > prior[0])
+            trip = name in tripped and not (check and check["outcome"] == "unavailable")
             db.execute("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?)",
-                       (ep, ts, peak(ts), speed, unhealthy, name in tripped, count))
+                       (ep, ts, peak(ts), speed, unhealthy, trip, count))
 
 
 def summarize(rows, high):

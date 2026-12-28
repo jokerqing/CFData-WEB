@@ -184,3 +184,24 @@ func TestProxySpeedPublicationMinimumIsIndependentOfSearchTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestChallengeDownload(t *testing.T) {
+	for _, input := range []string{"", "localhost:443", "127.0.0.1:443", "10.0.0.1:443", "192.0.2.1:65536"} {
+		if runChallengeProbe(strings.NewReader(input), &strings.Builder{}) {
+			t.Fatal("invalid input accepted")
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-9999999" {
+			t.Error("unexpected range")
+		}
+		w.Header().Set("Content-Range", "bytes 0-9999999/12000000")
+		w.WriteHeader(206)
+		w.Write(make([]byte, 10_000_000))
+	}))
+	defer srv.Close()
+	row, err := downloadProxyRange(context.Background(), srv.Client(), srv.URL, 10_000_000)
+	if err != nil || row.Bytes != 10_000_000 || row.Mbps != 80/row.Seconds {
+		t.Fatal("invalid probe")
+	}
+}
