@@ -10,3 +10,5 @@ haproxy.cfg
 *.sqlite3*
 !systemd/cfdata-hk-watch.service
 !systemd/cfdata-hk-watch.timer
+!systemd/cfdata-retest.service
+!systemd/cfdata-retest.timer

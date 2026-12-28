@@ -3,6 +3,7 @@
 import datetime, fcntl, ipaddress, json, math, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 import cf_stability
+import cf_candidates
 
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
@@ -58,7 +59,7 @@ def cap_slash24(items, limit, min_fill=0):
     return picked
 
 
-def validate_source(payload, now=None, history_dir=None):
+def validate_source(payload, now=None, history_dir=None, audit=None):
     now = time.time() if now is None else now
     if payload.get('schema') != 3 or payload.get('producer') != 'CFData-WEB' or payload.get('sourceIP') != expected_source_ip():
         raise ValueError('unrecognized CFData measurement source')
@@ -111,6 +112,18 @@ def validate_source(payload, now=None, history_dir=None):
     nodes = [dict(n) for n in nodes]
     for node in nodes:
         node.pop('stability', None)
+        node.pop('primaryEligible', None)
+    if audit is not None or 'candidateReview' in payload:
+        if history_dir is None:
+            raise cf_candidates.KeepCurrent('history_unavailable')
+        try:
+            nodes, results = cf_candidates.screen(nodes, payload, history_dir, now)
+        except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError) as exc:
+            raise cf_candidates.InvalidReview('invalid_review') from exc
+        if audit is not None:
+            audit.update(results)
+        if len(nodes) < MIN_NODES or not any(n['primaryEligible'] for n in nodes):
+            raise cf_candidates.KeepCurrent('insufficient_candidates')
     if history_dir is not None:
         try:
             scores = cf_stability.scores(history_dir, generated, [n['endpoint'] for n in nodes])
@@ -125,9 +138,12 @@ def validate_source(payload, now=None, history_dir=None):
         raise ValueError('invalid CF_HAPROXY_MAX_NODES')
     # Preserve two independent backup slots without raising the total cap.
     reserved = [n for n in ordered if n.get('hkWatch')][:min(2, limit - 1)]
-    priority = reserved + [n for n in ordered if not n.get('hkWatch')]
+    ordinary = [n for n in ordered if not n.get('hkWatch')]
+    priority = reserved + sorted(ordinary, key=lambda n: not n.get('primaryEligible', True))
     chosen = cap_slash24(priority, limit, min_fill=MIN_NODES)
     all_nodes = [n for n in ordered if n in chosen]
+    if audit is not None and not any(n['primaryEligible'] for n in all_nodes):
+        raise cf_candidates.KeepCurrent('insufficient_candidates')
     apac_nodes = cap_slash24([n for n in ordered if n.get('regionGroup') == 'apac'], limit)
     return all_nodes, apac_nodes
 
@@ -209,7 +225,7 @@ def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=P
 
 def build(template, all_nodes, apac_nodes):
     template = re.sub(r'(?m)^\s*server cf(?:apac(?:bk)?|us(?:bk)?|direct(?:bk)?|bk)?\d+\s+.*\n?', '', template)
-    regular = [n for n in all_nodes if not n.get('hkWatch')]
+    regular = [n for n in all_nodes if not n.get('hkWatch') and n.get('primaryEligible', True)]
     if not regular:
         raise ValueError('no regular primary candidates')
     cf_primary, _ = select_primary_tier(regular, 1, 4, 0.65, PRIMARY_MAX_WS_MS)
@@ -267,6 +283,21 @@ def fetch_source():
     return value
 
 
+def record_decisions(source, audit, outcome):
+    gen = int(source['generatedAt'])
+    decisions = dict(generation=gen, checkedAt=int(time.time()), outcome=outcome, candidates=audit)
+    counts = {key: sum(row['decision'] == key for row in audit.values())
+              for key in ('eligible', 'backup_only', 'severe', 'retest_failed')}
+    print(json.dumps(dict(candidateGate=outcome, generation=gen, counts=counts)), flush=True)
+    try:
+        atomic(DIR / f'candidates-{gen}.json', json.dumps(decisions) + '\n')
+        for path in DIR.glob('candidates-*.json'):
+            if path.stat().st_mtime < time.time()-7*86400:
+                path.unlink()
+    except OSError:
+        print('Cannot persist candidate decisions', file=sys.stderr)
+
+
 def main():
     DIR.mkdir(parents=True, exist_ok=True)
     with Path('/run/lock/cf-haproxy-update.lock').open('w') as lock:
@@ -274,10 +305,13 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        audit = {}
+        source = {}
         try:
             source = fetch_source()
-            all_nodes, apac_nodes = validate_source(source, history_dir=DIR)
-            changed = apply(build(TEMPLATE.read_text(), all_nodes, apac_nodes))
+            all_nodes, apac_nodes = validate_source(source, history_dir=DIR, audit=audit)
+            rendered = build(TEMPLATE.read_text(), all_nodes, apac_nodes)
+            changed = apply(rendered)
             atomic(DIR / 'source.json', json.dumps(source, indent=2) + '\n')
             status = {
                 'schema': 3,
@@ -296,7 +330,16 @@ def main():
                 'changed': changed,
                 'probes': [],
                 'selected': all_nodes,
+                'candidateDecisions': audit,
             }
+        except cf_candidates.InvalidReview as e:
+            # Preserve the working status file, including its Challenge binding.
+            record_decisions(source, audit, str(e))
+            return 1
+        except cf_candidates.KeepCurrent as e:
+            record_decisions(source, audit, str(e))
+            print(json.dumps(dict(previousConfigPreserved=True, reason=str(e))), flush=True)
+            return 0
         except Exception as e:
             status = {
                 'schema': 3,
@@ -309,6 +352,8 @@ def main():
             }
         status['checkedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
+        if status['ok']:
+            record_decisions(source, audit, 'accepted')
         summary = {k: status[k] for k in (
             'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated', 'hkReserved', 'sourceGeneratedAt', 'checkedAt'
         ) if k in status}

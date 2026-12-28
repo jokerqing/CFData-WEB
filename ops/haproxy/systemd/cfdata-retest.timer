@@ -1,0 +1,10 @@
+[Unit]
+Description=Check due candidate downloads once per minute
+
+[Timer]
+OnCalendar=*-*-* *:*:37
+AccuracySec=1s
+Unit=cfdata-retest.service
+
+[Install]
+WantedBy=timers.target

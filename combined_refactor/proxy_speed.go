@@ -133,11 +133,11 @@ func runProxySpeedTest(ctx context.Context, ip string, port int, target string) 
 }
 
 func runProxySpeedTestWithMinimum(ctx context.Context, ip string, port int, target string, minimumMbps float64) (float64, string, bool) {
-	return runProxyDownloads(ctx, ip, port, target, minimumMbps, nil)
+	return runProxyDownloads(ctx, ip, port, target, minimumMbps, nil, 0)
 }
 
 // A short check is independent of the scheduled three-round publication.
-func runProxyDownloads(ctx context.Context, ip string, port int, target string, minimumMbps float64, short *proxySpeedRound) (float64, string, bool) {
+func runProxyDownloads(ctx context.Context, ip string, port int, target string, minimumMbps float64, short *proxySpeedRound, size int64) (float64, string, bool) {
 	minimumMbps = max(proxySpeedMinimumMbps, minimumMbps)
 	cfg, enabled, err := loadProxySpeedConfig()
 	if !enabled {
@@ -198,9 +198,10 @@ func runProxyDownloads(ctx context.Context, ip string, port int, target string, 
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	if short != nil {
-		roundCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+		client.Timeout = probeTimeout(size)
+		roundCtx, stop := context.WithTimeout(ctx, probeTimeout(size))
 		defer stop()
-		row, downloadErr := downloadProxyRange(roundCtx, client, target, 10_000_000)
+		row, downloadErr := downloadProxyRange(roundCtx, client, target, size)
 		if downloadErr == nil {
 			*short = row
 		}
@@ -345,6 +346,18 @@ func runProxySpeedAlternatives(ctx context.Context, candidates []iptestResult, m
 
 // Only accept a single public endpoint on stdin. The exporter checks membership.
 func runChallengeProbe(input io.Reader, output io.Writer) bool {
+	return runRangeProbe(input, output, 10_000_000)
+}
+
+// Give both sizes the same minimum transfer budget of 10 Mbps.
+func probeTimeout(size int64) time.Duration {
+	return time.Duration(size) * 8 * time.Second / 10_000_000
+}
+
+func runRangeProbe(input io.Reader, output io.Writer, size int64) bool {
+	if size != 10_000_000 && size != 20_000_000 {
+		return false
+	}
 	raw, err := io.ReadAll(io.LimitReader(input, 65))
 	if err != nil || len(raw) > 64 {
 		return false
@@ -356,8 +369,8 @@ func runChallengeProbe(input io.Reader, output io.Writer) bool {
 		return false
 	}
 	var row proxySpeedRound
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second+probeTimeout(size))
 	defer cancel()
-	_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row)
+	_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
 	return enabled && failure == "" && json.NewEncoder(output).Encode(row) == nil
 }

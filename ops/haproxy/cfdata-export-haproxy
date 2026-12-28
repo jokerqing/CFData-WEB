@@ -153,16 +153,16 @@ def export(runtime):
     return out
 
 
-def dispatch(runtime, command):
+def dispatch(runtime, command, published=None):
     if command in ('', 'cfdata-export'):
-        return export(runtime)
+        return published() if published else export(runtime)
     match = re.fullmatch(r'cf-proxy-check ([0-9]{1,12}) ([0-9a-f]{64}) ([0-9a-f]{32})', command)
     if not match:
         raise ValueError('unknown command')
     generation, digest, nonce = match.groups()
     with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = json.loads(export(runtime))
+        current = json.loads(published(int(generation)) if published else export(runtime))
         if int(generation) != current['generatedAt']:
             raise ValueError('generation changed')
         ep = next(n['endpoint'] for n in current['nodes']
@@ -182,7 +182,12 @@ def dispatch(runtime, command):
 
 if __name__ == '__main__':
     try:
-        sys.stdout.buffer.write(dispatch(Path('/opt/cfdata/runtime'), os.environ.get('SSH_ORIGINAL_COMMAND', '')) + b'\n')
+        reader = None
+        if Path('/var/lib/cfdata-retest').is_dir():
+            from cf_retest import published
+            reader = published
+        sys.stdout.buffer.write(dispatch(Path('/opt/cfdata/runtime'),
+                                        os.environ.get('SSH_ORIGINAL_COMMAND', ''), reader) + b'\n')
     except Exception:
         print('CFData proxy export unavailable', file=sys.stderr)
         sys.exit(1)

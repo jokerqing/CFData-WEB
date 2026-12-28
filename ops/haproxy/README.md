@@ -53,11 +53,28 @@ systemctl list-timers cfdata-hk-watch.timer
 
 可通过停用观察定时器、移走私有名单并在下一代清单恢复普通选点来撤回独立组。需要立即回退时，同时还原已备份的导出器、更新器、看门狗和配置，校验配置后平滑重载，核对服务和长连接。不要把旧清单伪装成新代次。
 
+### 受控发布与候选延迟复测
+
+在测速端把当前 Go 版本的 Linux 可执行文件另存为 `/opt/cfdata/runtime/cfdata-retest`，权限 0755。它使用现有容器的代理配置和 Xray，独立于日常测速、Challenge 复核与香港观察进程。导出器和下面的服务必须访问同一台主机的私有状态目录。请先备份两端脚本、单元、状态及 SQLite 一致性副本。
+
+```sh
+install -d -m 700 /var/lib/cfdata-retest
+install -m 644 cf_retest.py /usr/local/libexec/
+install -m 644 systemd/cfdata-retest.service systemd/cfdata-retest.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cfdata-retest.timer
+```
+
+- 复测服务每分钟检查进度，按清单生成时间计时。首次上线若需对当前清单重新计时，先把已验证的原导出结果保存在私有目录的 `active.json`，再将同一份清单、当前整数时间和空的轮次表写入 `pending.json` 的 `manifest`、`startedAt`、`rounds`。保留原清单代次。全新部署等第一份复测完成再启用代理端更新器。
+- 范围为原导出清单中最多 8 个常规候选，优先平均 WS 不超过 800 ms 的节点，按原吞吐与 WS 综合分排序。香港独立名额仍仅用于备机。第一次最早第 5 分钟下载 10 MB，第二次最早第 12 分钟下载 20 MB，两次起点至少相隔 7 分钟。依次执行，逐节点保存进度。每代最多 240 MB 有效载荷，超时分别为 8 秒和 16 秒。使用完整 HTTP 206 范围和含建连的耗时。
+- 复测期间继续导出上一个已完成版本。两轮完成后原子发布并触发已有的 `cfdata-push.service`，使用独立受限 SSH 通道通知更新器。拉取定时器仍可兜底。上代清单在有效期内可供已加载的 Challenge 检查核实端点。不要让普通导出账号获得交互式 shell。复测明细保存在 `/var/lib/cfdata-retest/review-*.json`，只在本机按代次与端点关联。
+- 切换版本时先安装测速端脚本、单元和导出器，随后安装代理端模块与更新器。回退时先恢复代理端更新器和选点模块，再停止复测定时器与服务并恢复导出器。保留快照、复测记录及数据库用于排查。
+
 ## 代理端
 
 ```sh
 install -d -m 700 /etc/cf-haproxy /var/lib/cf-haproxy
-install -m 644 cf_challenge.py cf_stability.py /usr/local/sbin/
+install -m 644 cf_challenge.py cf_stability.py cf_candidates.py /usr/local/sbin/
 install -m 755 cf-haproxy-update cf-haproxy-watchdog /usr/local/sbin/
 install -m 644 systemd/cf-haproxy-*.service systemd/cf-haproxy-*.timer /etc/systemd/system/
 install -Dm644 systemd/cf-haproxy-update.service.d/override.conf /etc/systemd/system/cf-haproxy-update.service.d/override.conf
@@ -95,6 +112,16 @@ systemctl enable --now cfdata-push.path
 ```
 
 在代理端核对更新器实际执行结果。通知失败时，15 分钟定时拉取仍可独立工作。
+
+### 主节点资格与严重故障
+
+更新器只接收带绑定代次和完整复测结果的清单。按端点跨高峰和平峰读取复测完成前 24 小时的有效历史，先排除严重故障，再运行原有分时评分、网段去重和主备选择。计量服务不可用的样本不当作低速，明确 Challenge 以实际代理复核为准。符合任意一项即从本次可用池剔除。
+
+- 有 6 条有效记录，最近 6 条中至少 4 条低于 10 Mbps。
+- 6 小时内至少两次停用，并至少两次有非零且低于 10 Mbps 的吞吐或已确认的代理下载失败。旧库含义不明的零值不能单独佐证这条规则。
+- 24 小时至少 12 条有效样本，低于 20 Mbps 的比例超过一半。
+
+两轮复测都达到 20 Mbps 才可竞争主节点。这个下限用于排除失速，50 Mbps 仍是性能目标。已确认失败或低速的复测端点不投入本代；未入围复测或测量服务不可用的端点最多作为备机。若没有合格主节点、总量不足三个或历史库无法读取，保留上一份配置及有效状态。代理端 `candidates-*.json` 记录每代的原因、实际复测速率、决策及统计值。复测档案与决策文件保留约七天，仅限本机。对比时按端点关联，槽位序号会随重选变动。
 
 ## 选点与晚高峰排查
 

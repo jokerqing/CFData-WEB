@@ -205,3 +205,12 @@ func TestChallengeDownload(t *testing.T) {
 		t.Fatal("invalid probe")
 	}
 }
+
+func TestCandidateBudget(t *testing.T) {
+	if probeTimeout(10_000_000) != 8*time.Second || probeTimeout(20_000_000) != 16*time.Second {
+		t.Fatal("wrong transfer deadline")
+	}
+	if runRangeProbe(strings.NewReader("192.0.2.1:443"), &strings.Builder{}, 1) {
+		t.Fatal("unexpected probe size")
+	}
+}
