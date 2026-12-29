@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,12 @@ PRIMARY_MAX_WS_MS = 1050
 MAX_OFFICIAL_SHORTLIST = 4
 MAX_REVPROXY_SHORTLIST = 4
 MAX_DEFER_AGE_SEC = 2100
+MAX_TRANSIENT_RETRIES = 3
+
+
+class RetestInterrupted(Exception):
+    """Raised on SIGTERM/SIGINT so leases release cleanly without corrupting checkpoints."""
+
 
 CF_OFFICIAL_V4 = [
     ipaddress.ip_network(c) for c in (
@@ -104,17 +111,36 @@ def shortlist(nodes):
     return chosen
 
 
+def _is_container_restart_error(returncode: int, stderr_bytes: bytes) -> bool:
+    if returncode < 0 or returncode in (125, 126, 137, 143):
+        return True
+    err_txt = (stderr_bytes or b'').decode('utf-8', 'replace').lower()
+    return any(tok in err_txt for tok in (
+        'is not running', 'restarting', 'no such container', 'container is paused', 'signal: terminated', 'signal: killed'
+    ))
+
+
 def probe(endpoint, size):
     host, port = endpoint.split(':')
     addr = ipaddress.IPv4Address(host)
     if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
         raise ValueError('invalid probe destination')
     flag = {10_000_000: '--challenge-probe', 20_000_000: '--candidate-probe'}[size]
+    local_bin = os.environ.get('CFDATA_RETEST_BIN')
+    cmd = ([local_bin, flag] if local_bin else
+           ['docker', 'exec', '-i', '-e', 'CFDATA_PROBE_ROLE=retest',
+            '--user', '65532:65532', 'cfdata', '/app/cfdata-retest', flag])
+    env = dict(os.environ, CFDATA_PROBE_ROLE='retest')
     try:
-        p = subprocess.run(['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
-                            '/app/cfdata-retest', flag], input=endpoint.encode(),
-                           timeout=24, capture_output=True, check=True)
+        p = subprocess.run(cmd, input=endpoint.encode(), timeout=24,
+                           capture_output=True, check=False, env=env)
+        if p.returncode != 0:
+            if _is_container_restart_error(p.returncode, p.stderr):
+                return {'outcome': 'transient_restart'}
+            return {'outcome': 'unavailable'}
         row = json.loads(p.stdout)
+        if row.get('preempted') is True:
+            return {'outcome': 'preempted'}
         if row == dict(status=0, bytes=0, seconds=0, mbps=0):
             return {'outcome': 'failed'}
         if (row['status'] == 206 and row['bytes'] == size
@@ -129,75 +155,120 @@ def probe(endpoint, size):
                 out['ttfb'] = round(float(ttfb), 4)
                 out['bodyMbps'] = round(size * 8 / 1e6 / max(0.05, row['seconds'] - float(ttfb)), 4)
             return out
+    except RetestInterrupted:
+        raise
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, ArithmeticError):
         pass
     return {'outcome': 'unavailable'}
 
 
 def advance(state, manifest, measure=probe, clock=time.time, lease_dir=None):
-    """Checkpoint individual checks, deferring or flagging cross-process download contention."""
+    """Checkpoint individual checks, surviving mid-retest restarts and fault-check preemption without duplicate publication."""
     pending = state / 'pending.json'
     active = state / 'active.json'
-    generation = manifest['generatedAt']
+    generation = int(manifest['generatedAt'])
+    review_path = state / f'review-{generation}.json'
     old = json.loads(active.read_bytes()) if active.exists() else {}
-    if old.get('generatedAt', 0) > generation:
+    if int(old.get('generatedAt', 0)) > generation:
         raise ValueError('generation rollback')
-    if old.get('generatedAt') == generation and old.get('candidateReview'):
+    if (int(old.get('generatedAt', 0)) == generation and old.get('candidateReview')) or review_path.exists():
+        pending.unlink(missing_ok=True)
         return False
     work = json.loads(pending.read_bytes()) if pending.exists() else {}
     if work.get('manifest', {}).get('generatedAt') != generation:
-        work = dict(manifest=manifest, startedAt=generation, rounds={}, overlapRetries={})
+        work = dict(manifest=manifest, startedAt=generation, rounds={}, overlapRetries={}, transientRetries={})
         save(pending, work)
     frozen = work['manifest']
     start, rounds = work['startedAt'], work['rounds']
     overlap_retries = work.setdefault('overlapRetries', {})
+    transient_retries = work.setdefault('transientRetries', {})
     candidates = shortlist(frozen['nodes'])
     if not candidates:
         raise ValueError('empty shortlist')
-    for stage, (delay, size) in enumerate(((300, 10_000_000), (720, 20_000_000))):
-        if clock() < start + delay:
-            return False
-        for node in candidates:
-            ep = node['endpoint']
-            rows = rounds.setdefault(ep, [])
-            if len(rows) > stage:
-                continue
-            if stage and clock() < rows[0]['startedAt'] + 420:
+    try:
+        for stage, (delay, size) in enumerate(((300, 10_000_000), (720, 20_000_000))):
+            if clock() < start + delay:
                 return False
-            now_ts = clock()
-            if (lease_dir is not None and cf_busy is not None
-                    and cf_busy.is_busy_for(lease_dir, 'retest', now=now_ts)):
-                if now_ts - start < MAX_DEFER_AGE_SEC:
+            for node in candidates:
+                ep = node['endpoint']
+                rows = rounds.setdefault(ep, [])
+                if len(rows) > stage:
+                    continue
+                if stage and clock() < rows[0]['startedAt'] + 420:
                     return False
-            if lease_dir is not None and cf_busy is not None:
-                with cf_busy.acquire_lease(lease_dir, 'retest', ttl=28.0, now=now_ts):
-                    begin_f = clock()
-                    result = measure(ep, size)
-                    end_f = clock()
-                cf_busy.record_transfer_window(lease_dir, 'retest', begin_f, end_f)
-                if cf_busy.window_overlapped(lease_dir, 'retest', begin_f, end_f):
-                    retry_key = f'{ep}:{stage}'
-                    if overlap_retries.get(retry_key, 0) < 1 and end_f - start < MAX_DEFER_AGE_SEC:
-                        overlap_retries[retry_key] = overlap_retries.get(retry_key, 0) + 1
+                now_ts = clock()
+                if (lease_dir is not None and cf_busy is not None
+                        and cf_busy.is_busy_for(lease_dir, 'retest', now=now_ts)):
+                    if now_ts - start < MAX_DEFER_AGE_SEC:
+                        work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': 'deferred_busy', 'at': int(now_ts)}
                         save(pending, work)
                         return False
-                    result = {'outcome': 'overlap', 'overlap': True}
-                begin, end = int(begin_f), int(end_f)
-            else:
-                begin = int(now_ts)
-                result = measure(ep, size)
-                end = int(clock())
-            rows.append(dict(result, startedAt=begin, checkedAt=end))
-            save(pending, work)
-            print('candidate', candidates.index(node)+1, 'round', stage+1,
-                  result['outcome'], round(result.get('mbps', 0), 2), flush=True)
+                retry_key = f'{ep}:{stage}'
+                if lease_dir is not None and cf_busy is not None:
+                    with cf_busy.acquire_lease(lease_dir, 'retest', ttl=28.0, now=now_ts):
+                        begin_f = clock()
+                        result = measure(ep, size)
+                        end_f = clock()
+                    if result.get('outcome') == 'preempted':
+                        if end_f - start < MAX_DEFER_AGE_SEC:
+                            work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': 'preempted_by_fault_check', 'at': int(end_f)}
+                            save(pending, work)
+                            return False
+                        result = {'outcome': 'unavailable'}
+                    elif result.get('outcome') == 'transient_restart':
+                        tries = int(transient_retries.get(retry_key, 0))
+                        if tries < MAX_TRANSIENT_RETRIES and end_f - start < MAX_DEFER_AGE_SEC:
+                            transient_retries[retry_key] = tries + 1
+                            work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': 'transient_restart', 'attempt': tries + 1, 'at': int(end_f)}
+                            save(pending, work)
+                            return False
+                        result = {'outcome': 'unavailable'}
+                    else:
+                        cf_busy.record_transfer_window(lease_dir, 'retest', begin_f, end_f)
+                        if cf_busy.window_overlapped(lease_dir, 'retest', begin_f, end_f):
+                            if overlap_retries.get(retry_key, 0) < 1 and end_f - start < MAX_DEFER_AGE_SEC:
+                                overlap_retries[retry_key] = overlap_retries.get(retry_key, 0) + 1
+                                work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': 'window_overlap_retry', 'at': int(end_f)}
+                                save(pending, work)
+                                return False
+                            result = {'outcome': 'overlap', 'overlap': True}
+                    begin, end = int(begin_f), int(end_f)
+                else:
+                    begin = int(now_ts)
+                    result = measure(ep, size)
+                    end = int(clock())
+                    if result.get('outcome') in ('preempted', 'transient_restart'):
+                        tries = int(transient_retries.get(retry_key, 0))
+                        if tries < MAX_TRANSIENT_RETRIES and end - start < MAX_DEFER_AGE_SEC:
+                            transient_retries[retry_key] = tries + 1
+                            work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': result['outcome'], 'attempt': tries + 1, 'at': end}
+                            save(pending, work)
+                            return False
+                        result = {'outcome': 'unavailable'}
+                rows.append(dict(result, startedAt=begin, checkedAt=end))
+                save(pending, work)
+                print('candidate', candidates.index(node)+1, 'round', stage+1,
+                      result['outcome'], round(result.get('mbps', 0), 2), flush=True)
+    except RetestInterrupted:
+        work['lastInterrupt'] = {'reason': 'sigterm_during_retest', 'at': int(clock())}
+        save(pending, work)
+        return False
+
+    # Re-verify under state lock right before atomic publication to prevent rollback or duplicate publication
+    latest_old = json.loads(active.read_bytes()) if active.exists() else {}
+    if int(latest_old.get('generatedAt', 0)) > generation:
+        raise ValueError('generation rollback')
+    if (int(latest_old.get('generatedAt', 0)) == generation and latest_old.get('candidateReview')) or review_path.exists():
+        pending.unlink(missing_ok=True)
+        return False
+
     review = dict(generation=generation, startedAt=start, finishedAt=int(clock()), rounds=rounds)
     reviewed = dict(frozen, candidateReview=review)
     if len(json.dumps(reviewed, separators=(',', ':')).encode()) > 40000:
         raise ValueError('review exceeds export limit')
-    save(state / f'review-{generation}.json', reviewed)
-    if old and old.get('generatedAt') != generation:
-        save(state / 'previous.json', old)
+    save(review_path, reviewed)
+    if latest_old and latest_old.get('generatedAt') != generation:
+        save(state / 'previous.json', latest_old)
     save(active, reviewed)
     pending.unlink(missing_ok=True)
     for path in state.glob('review-*.json'):
@@ -220,6 +291,13 @@ def published(generation=None):
 def main():
     os.umask(0o077)
     STATE.mkdir(mode=0o700, exist_ok=True)
+
+    def _handle_stop(_sig, _frame):
+        raise RetestInterrupted()
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         export = runpy.run_path('/usr/local/libexec/cfdata-export-haproxy')['export']

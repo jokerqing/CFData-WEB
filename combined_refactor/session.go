@@ -117,7 +117,14 @@ func (s *appSession) startTaskNamed(label string, mode string, params map[string
 }
 
 func (s *appSession) runTaskSync(run taskStarter) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	return s.runTaskSyncWithContext(context.Background(), run)
+}
+
+func (s *appSession) runTaskSyncWithContext(parent context.Context, run taskStarter) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	started := s.beginTask(cancel, "", "", nil)
 	if !started {
 		cancel()
@@ -126,7 +133,7 @@ func (s *appSession) runTaskSync(run taskStarter) error {
 	defer cancel()
 	defer s.endTask()
 	run(ctx, s)
-	return nil
+	return parent.Err()
 }
 
 func (s *appSession) stopTask() {

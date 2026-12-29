@@ -50,6 +50,9 @@ type cliConfig struct {
 	noColor           bool
 	compactIPv4       bool
 	export            cliExportConfig
+	taskCtx           context.Context
+	scheduleSlot      string
+	publishedGen      int64
 }
 
 type cliExportConfig struct {
@@ -1201,11 +1204,21 @@ func runOfficialCLI(cfg *cliConfig) error {
 		scanMode = scanModeTCPing
 	}
 
+	baseCtx := cfg.taskCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	session := newCLISession(cfg)
-	if err := session.runTaskSync(func(ctx context.Context, session *appSession) {
+	if err := session.runTaskSyncWithContext(baseCtx, func(ctx context.Context, session *appSession) {
 		runOfficialTask(ctx, session, cfg.ipType, cfg.threads, cfg.port, cfg.delay, scanMode)
 	}); err != nil {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		return cliTaskError(err)
+	}
+	if baseCtx.Err() != nil {
+		return baseCtx.Err()
 	}
 
 	session.scanMutex.Lock()
@@ -1228,10 +1241,16 @@ func runOfficialCLI(cfg *cliConfig) error {
 	session.testMutex.Lock()
 	session.testResults = nil
 	session.testMutex.Unlock()
-	if err := session.runTaskSync(func(ctx context.Context, session *appSession) {
+	if err := session.runTaskSyncWithContext(baseCtx, func(ctx context.Context, session *appSession) {
 		runDetailedTest(ctx, session, dc, cfg.port, cfg.delay, scanMode)
 	}); err != nil {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		return cliTaskError(err)
+	}
+	if baseCtx.Err() != nil {
+		return baseCtx.Err()
 	}
 
 	session.testMutex.Lock()
@@ -1245,7 +1264,10 @@ func runOfficialCLI(cfg *cliConfig) error {
 		sortOfficialTestResults(results)
 		setCLIProgress(session, "speed", 0, cfg.speedLimit)
 		fmt.Printf("%s[official]%s 开始测速：目标上限=%d，测速阈值=%.2fMB/s，最大丢包率=%.2f%%\n", ansiGreen, ansiReset, cfg.speedLimit, cfg.speedMin, cfg.lossMax)
-		results = runOfficialSpeedTests(context.Background(), session, results, cfg.port, cfg.speedLimit, cfg.speedMin, cfg.lossMax, firstNonEmpty(cfg.speedURL, speedTestURL))
+		results = runOfficialSpeedTests(baseCtx, session, results, cfg.port, cfg.speedLimit, cfg.speedMin, cfg.lossMax, firstNonEmpty(cfg.speedURL, speedTestURL))
+	}
+	if baseCtx.Err() != nil {
+		return baseCtx.Err()
 	}
 	rows := officialResultRows(scanResults, results, scanMode)
 	rows = filterOfficialCLIResultRows(rows, cfg.officialQualified, cfg.speedLimit > 0, cfg.speedMin, cfg.lossMax)
@@ -1294,6 +1316,10 @@ func runNSBCLI(cfg *cliConfig) error {
 	if strings.TrimSpace(cfg.outFile) == "" {
 		cfg.outFile = "ip.csv"
 	}
+	baseCtx := cfg.taskCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	inputName := cfg.file
 	content := ""
 	if strings.TrimSpace(cfg.file) != "" {
@@ -1303,21 +1329,27 @@ func runNSBCLI(cfg *cliConfig) error {
 		}
 	} else {
 		_, proxyEnabled, _ := loadProxySpeedConfig()
-		content, inputName, err = fetchNetworkSourceURLsWithPolicy(context.Background(), cfg.sourceURL, proxyEnabled)
+		content, inputName, err = fetchNetworkSourceURLsWithPolicy(baseCtx, cfg.sourceURL, proxyEnabled)
 		if err != nil {
 			return fmt.Errorf("获取非标网络输入失败: %w", err)
 		}
 	}
 
 	session := newCLISession(cfg)
-	if err := session.runTaskSync(func(ctx context.Context, session *appSession) {
+	if err := session.runTaskSyncWithContext(baseCtx, func(ctx context.Context, session *appSession) {
 		scanMode := cfg.scanMode
 		if scanMode == "" {
 			scanMode = scanModeTCPing
 		}
 		runNSBTask(ctx, session, inputName, content, cfg.outFile, cfg.threads, cfg.nsbFallbackPort, cfg.speedTest, firstNonEmpty(cfg.speedURL, speedTestURL), cfg.enableTLS, cfg.delay, cfg.resultLimit, cfg.nsbDC, cfg.nsbSpeedMin, cfg.lossMax, cfg.nsbSpeedLimit, cfg.compactNSB, scanMode, cfg.wsProbe)
 	}); err != nil {
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
+		}
 		return cliTaskError(err)
+	}
+	if baseCtx.Err() != nil {
+		return baseCtx.Err()
 	}
 	session.nsbMutex.Lock()
 	rows := nsbPayloadRows(session.nsbHeaders, session.nsbRows)
@@ -1326,7 +1358,7 @@ func runNSBCLI(cfg *cliConfig) error {
 	rows = filterCLIResultRowsByQualification(rows, cfg.nsbQualified, cfg.speedTest > 0 && cfg.nsbSpeedLimit > 0, cfg.nsbSpeedMin, cfg.lossMax)
 	if len(rows) == 0 {
 		fmt.Printf("%s[nsb]%s 没有符合导出条件的结果\n", ansiYellow, ansiReset)
-		if err := publishProxySpeedManifest(cfg, rows, proxyStarted); err != nil {
+		if err := publishProxySpeedManifest(cfg, rows, proxyStarted); err != nil && !errors.Is(err, errDuplicateScheduleSlot) {
 			return err
 		}
 		return nil
@@ -1334,15 +1366,22 @@ func runNSBCLI(cfg *cliConfig) error {
 	if shouldPub, err := shouldPublishProxySpeedManifest(cfg); err != nil {
 		return err
 	} else if shouldPub {
+		updateActiveSchedulePhase("publishing")
 		proofs, _ := collectProxySpeedProofs(cfg, rows, proxyStarted)
 		if len(proofs) < 3 {
 			return publishProxySpeedManifest(cfg, rows, proxyStarted)
+		}
+		if baseCtx.Err() != nil {
+			return baseCtx.Err()
 		}
 		content, err := writeCLIExportFile(cfg, rows, "nsb")
 		if err != nil {
 			return err
 		}
 		if err := publishProxySpeedManifest(cfg, rows, proxyStarted); err != nil {
+			if errors.Is(err, errDuplicateScheduleSlot) {
+				return nil
+			}
 			return err
 		}
 		return uploadCLIExportContent(cfg, content)

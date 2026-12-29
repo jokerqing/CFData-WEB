@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +32,45 @@ const proxySpeedBytes int64 = 50_000_000
 const proxySpeedRounds = 3
 const proxySpeedMinimumMbps = 20.0
 const maxProxyL3WallBudget = 16 * time.Minute
+const leaseProtocolVersion = 2
+
+var errDuplicateScheduleSlot = errors.New("duplicate schedule slot already published")
+var selfBinarySHAOnce sync.Once
+var cachedSelfBinarySHA string
+
+func selfBinarySHA256() string {
+	selfBinarySHAOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil || strings.TrimSpace(exe) == "" {
+			return
+		}
+		f, err := os.Open(exe)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err == nil {
+			cachedSelfBinarySHA = hex.EncodeToString(h.Sum(nil))
+		}
+	})
+	return cachedSelfBinarySHA
+}
+
+func writeProtocolInfo(w io.Writer) error {
+	return json.NewEncoder(w).Encode(map[string]any{
+		"appVersion":    appVersion,
+		"leaseProtocol": leaseProtocolVersion,
+		"binarySha256":  selfBinarySHA256(),
+		"capabilities": []string{
+			"safe-interrupt",
+			"slot-dedup",
+			"fault-preempt-40ms",
+			"atomic-tags",
+			"monotonic-generation",
+		},
+	})
+}
 
 type proxySpeedConfig struct {
 	Enabled bool   `json:"enabled"`
@@ -358,43 +399,70 @@ func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.T
 	if err != nil {
 		return err
 	}
-	doc := map[string]any{
-		"schema":         3,
-		"producer":       "CFData-WEB",
-		"sourceIP":       sourceIP,
-		"generatedAt":    time.Now().Unix(),
-		"speedURL":       cfg.speedURL,
-		"thresholdMbps":  requiredMbps,
-		"wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS,
-		"bytesPerRound":  proxySpeedBytes,
-		"rounds":         proxySpeedRounds,
-		"nodes":          proofs,
-	}
-	if rawFunnel := latestProxyFunnel.Load(); rawFunnel != nil {
-		if f, ok := rawFunnel.(proxyFunnelStats); ok && f.InputParsed > 0 {
-			doc["funnel"] = f
+	return withExclusiveLockFile(filepath.Join(filepath.Dir(path), ".proxy-quality-publish.lock"), 15*time.Second, func() error {
+		var prevGen int64
+		var prevSlot string
+		if prevRaw, readErr := os.ReadFile(path); readErr == nil {
+			var prevDoc struct {
+				GeneratedAt  int64  `json:"generatedAt"`
+				ScheduleSlot string `json:"scheduleSlot"`
+			}
+			if json.Unmarshal(prevRaw, &prevDoc) == nil {
+				prevGen = prevDoc.GeneratedAt
+				prevSlot = strings.TrimSpace(prevDoc.ScheduleSlot)
+			}
 		}
-	}
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".proxy-quality-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(tmp.Name(), path)
+		if slot := strings.TrimSpace(cfg.scheduleSlot); slot != "" && prevSlot == slot {
+			cfg.publishedGen = prevGen
+			return errDuplicateScheduleSlot
+		}
+		newGen := max(time.Now().Unix(), prevGen+1)
+		doc := map[string]any{
+			"schema":         3,
+			"producer":       "CFData-WEB",
+			"leaseProtocol":  leaseProtocolVersion,
+			"sourceIP":       sourceIP,
+			"generatedAt":    newGen,
+			"speedURL":       cfg.speedURL,
+			"thresholdMbps":  requiredMbps,
+			"wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS,
+			"bytesPerRound":  proxySpeedBytes,
+			"rounds":         proxySpeedRounds,
+			"nodes":          proofs,
+		}
+		if slot := strings.TrimSpace(cfg.scheduleSlot); slot != "" {
+			doc["scheduleSlot"] = slot
+		}
+		if rawFunnel := latestProxyFunnel.Load(); rawFunnel != nil {
+			if f, ok := rawFunnel.(proxyFunnelStats); ok && f.InputParsed > 0 {
+				doc["funnel"] = f
+			}
+		}
+		data, marshalErr := json.MarshalIndent(doc, "", "  ")
+		if marshalErr != nil {
+			return marshalErr
+		}
+		tmp, tmpErr := os.CreateTemp(filepath.Dir(path), ".proxy-quality-*")
+		if tmpErr != nil {
+			return tmpErr
+		}
+		defer os.Remove(tmp.Name())
+		if _, tmpErr = tmp.Write(data); tmpErr == nil {
+			tmpErr = tmp.Sync()
+		}
+		closeErr := tmp.Close()
+		if tmpErr != nil {
+			return tmpErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if renameErr := os.Rename(tmp.Name(), path); renameErr != nil {
+			return renameErr
+		}
+		cfg.publishedGen = newGen
+		return nil
+	})
 }
 
 func detectMeasurementSourceIPv4() (string, error) {
@@ -645,9 +713,75 @@ func proxyFaultPriorityRequested(now float64) bool {
 	return doc.ExpiresAt > now
 }
 
+func withExclusiveLockFile(lockPath string, staleTTL time.Duration, fn func() error) error {
+	_ = os.MkdirAll(filepath.Dir(lockPath), 0755)
+	deadline := time.Now().Add(2 * time.Second)
+	acquired := false
+	for time.Now().Before(deadline) {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			acquired = true
+			break
+		}
+		if st, statErr := os.Stat(lockPath); statErr == nil && time.Since(st.ModTime()) > staleTTL {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		time.Sleep(8 * time.Millisecond)
+	}
+	if acquired {
+		defer os.Remove(lockPath)
+	}
+	return fn()
+}
+
+func proxyUpgradePending(now float64) bool {
+	data, err := os.ReadFile(filepath.Join(proxyLeaseDir(), "upgrade-pending.json"))
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		ExpiresAt float64 `json:"expiresAt"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return false
+	}
+	return doc.ExpiresAt > now
+}
+
+func requestProxyFaultPriority(ttl time.Duration) func() {
+	now := float64(time.Now().UnixNano()) / 1e9
+	token := fmt.Sprintf("%d-%.6f", os.Getpid(), now)
+	path := filepath.Join(proxyLeaseDir(), "fault-priority.json")
+	writeAtomicLeaseJSON(path, map[string]any{
+		"role":        "fault-check",
+		"protocol":    leaseProtocolVersion,
+		"token":       token,
+		"requestedAt": now,
+		"expiresAt":   now + ttl.Seconds(),
+	})
+	return func() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		var cur struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(raw, &cur) == nil && (cur.Token == "" || cur.Token == token) {
+			_ = os.Remove(path)
+		}
+	}
+}
+
 func proxyIsBusyFor(role string) bool {
 	now := float64(time.Now().UnixNano()) / 1e9
 	if role != "fault-check" && proxyFaultPriorityRequested(now) {
+		return true
+	}
+	if (role == "hk-watch" || role == "retest") && proxyUpgradePending(now) {
 		return true
 	}
 	var conflicts []string
@@ -670,24 +804,84 @@ func proxyIsBusyFor(role string) bool {
 func acquireProxyLease(role string, ttl time.Duration) func() {
 	now := float64(time.Now().UnixNano()) / 1e9
 	token := fmt.Sprintf("%d-%.6f", os.Getpid(), now)
-	path := filepath.Join(proxyLeaseDir(), role+".json")
-	writeAtomicLeaseJSON(path, map[string]any{
-		"role":      role,
-		"token":     token,
-		"startedAt": now,
-		"expiresAt": now + ttl.Seconds(),
+	dir := proxyLeaseDir()
+	path := filepath.Join(dir, role+".json")
+	_ = withExclusiveLockFile(filepath.Join(dir, ".arbitrator.lock"), 5*time.Second, func() error {
+		writeAtomicLeaseJSON(path, map[string]any{
+			"role":         role,
+			"protocol":     leaseProtocolVersion,
+			"binarySha256": selfBinarySHA256(),
+			"token":        token,
+			"startedAt":    now,
+			"expiresAt":    now + ttl.Seconds(),
+		})
+		return nil
 	})
 	return func() {
-		data, err := os.ReadFile(path)
-		if err != nil {
+		_ = withExclusiveLockFile(filepath.Join(dir, ".arbitrator.lock"), 5*time.Second, func() error {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil
+			}
+			var cur struct {
+				Token string `json:"token"`
+			}
+			if json.Unmarshal(data, &cur) == nil && cur.Token == token {
+				_ = os.Remove(path)
+			}
+			return nil
+		})
+	}
+}
+
+// Cooperatively abort an in-flight background download within <=40ms when a production
+// 403 fault check requests priority so fault-check never contends or blocks.
+func withFaultPreemption(parent context.Context, preempted *atomic.Bool) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	check := func() bool {
+		now := float64(time.Now().UnixNano()) / 1e9
+		if proxyFaultPriorityRequested(now) || proxyLeaseActive("fault-check", now) {
+			if preempted != nil {
+				preempted.Store(true)
+			}
+			cancel()
+			return true
+		}
+		return false
+	}
+	if check() {
+		return ctx, cancel
+	}
+	go func() {
+		ticker := time.NewTicker(35 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if check() {
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
+}
+
+func waitForBackgroundLeasesToClear(maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	sawBusy := false
+	for time.Now().Before(deadline) {
+		now := float64(time.Now().UnixNano()) / 1e9
+		if !proxyLeaseActive("retest", now) && !proxyLeaseActive("hk-watch", now) && !proxyLeaseActive("nsb-scan", now) {
+			if sawBusy {
+				time.Sleep(60 * time.Millisecond)
+			}
 			return
 		}
-		var cur struct {
-			Token string `json:"token"`
-		}
-		if json.Unmarshal(data, &cur) == nil && cur.Token == token {
-			_ = os.Remove(path)
-		}
+		sawBusy = true
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -701,7 +895,7 @@ func yieldForFaultPriority(ctx context.Context, maxWait time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(120 * time.Millisecond):
 		}
 	}
 }
@@ -718,25 +912,29 @@ func recordProxyTransferWindow(role string, start, end time.Time) {
 	if e < s {
 		e = s
 	}
-	path := filepath.Join(proxyLeaseDir(), "recent-windows.json")
-	var doc struct {
-		Windows []proxyTransferWindow `json:"windows"`
-	}
-	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, &doc)
-	}
-	cutoff := e - 7200
-	kept := make([]proxyTransferWindow, 0, len(doc.Windows)+1)
-	for _, w := range doc.Windows {
-		if w.End >= cutoff {
-			kept = append(kept, w)
+	dir := proxyLeaseDir()
+	path := filepath.Join(dir, "recent-windows.json")
+	_ = withExclusiveLockFile(filepath.Join(dir, ".arbitrator.lock"), 5*time.Second, func() error {
+		var doc struct {
+			Windows []proxyTransferWindow `json:"windows"`
 		}
-	}
-	kept = append(kept, proxyTransferWindow{Role: role, Start: s, End: e})
-	if len(kept) > 96 {
-		kept = kept[len(kept)-96:]
-	}
-	writeAtomicLeaseJSON(path, map[string]any{"windows": kept})
+		if raw, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(raw, &doc)
+		}
+		cutoff := e - 7200
+		kept := make([]proxyTransferWindow, 0, len(doc.Windows)+1)
+		for _, w := range doc.Windows {
+			if w.End >= cutoff {
+				kept = append(kept, w)
+			}
+		}
+		kept = append(kept, proxyTransferWindow{Role: role, Start: s, End: e})
+		if len(kept) > 96 {
+			kept = kept[len(kept)-96:]
+		}
+		writeAtomicLeaseJSON(path, map[string]any{"protocol": leaseProtocolVersion, "windows": kept})
+		return nil
+	})
 }
 
 func proxyWindowOverlapped(role string, start, end time.Time) bool {
@@ -932,9 +1130,38 @@ func runProbe(input io.Reader, output io.Writer, size int64, trial bool) bool {
 	var row proxySpeedRound
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second+probeTimeout(size))
 	defer cancel()
-	_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
-	if !enabled || failure != "" {
-		return false
+	probeRole := strings.TrimSpace(os.Getenv("CFDATA_PROBE_ROLE"))
+	if !trial && probeRole == "retest" {
+		var preempted atomic.Bool
+		pCtx, stopPreempt := withFaultPreemption(ctx, &preempted)
+		_, failure, enabled := runProxyDownloads(pCtx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
+		stopPreempt()
+		if preempted.Load() {
+			return json.NewEncoder(output).Encode(struct {
+				proxySpeedRound
+				Preempted bool `json:"preempted"`
+			}{proxySpeedRound{}, true}) == nil
+		}
+		if !enabled || failure != "" {
+			return false
+		}
+	} else if !trial && size == 10_000_000 && os.Getenv("CFDATA_PARENT_LEASE") != "1" {
+		clearPrio := requestProxyFaultPriority(18 * time.Second)
+		defer clearPrio()
+		waitForBackgroundLeasesToClear(700 * time.Millisecond)
+		release := acquireProxyLease("fault-check", 16*time.Second)
+		dlStart := time.Now()
+		_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
+		recordProxyTransferWindow("fault-check", dlStart, time.Now())
+		release()
+		if !enabled || failure != "" {
+			return false
+		}
+	} else {
+		_, failure, enabled := runProxyDownloads(ctx, ip.String(), port, googleProxySpeedURL, 0, &row, size)
+		if !enabled || failure != "" {
+			return false
+		}
 	}
 	if trial {
 		return json.NewEncoder(output).Encode(struct {

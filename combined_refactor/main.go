@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -140,6 +142,12 @@ func hasNoColorArg() bool {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--protocol-info" {
+		if err := writeProtocolInfo(os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "--trial-") {
 		size, ok := map[string]int64{
 			"--trial-10": 10_000_000, "--trial-50": proxySpeedBytes,
@@ -316,7 +324,17 @@ func main() {
 		Addr:              addr,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	if err := server.ListenAndServe(); err != nil {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		fmt.Printf("[shutdown] 收到停止信号 %v，安全记录在途任务状态并平滑退出...\n", sig)
+		shutdownScheduler(sig.String(), 4*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutCtx)
+	}()
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Printf("启动失败: %v\n", err)
 	}
 }

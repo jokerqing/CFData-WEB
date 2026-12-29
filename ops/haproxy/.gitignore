@@ -1,4 +1,5 @@
 !cfdata-export-haproxy
+!cfdata-safe-upgrade.py
 !systemd/cfdata-push.path
 !systemd/cfdata-push.service
 __pycache__/

@@ -230,6 +230,17 @@ def export(runtime, trial=False):
     return out
 
 
+def run_challenge_exec(runtime, ep, extra_env=None):
+    local_bin = os.environ.get('CFDATA_CHALLENGE_BIN')
+    cmd = ([local_bin, '--challenge-probe'] if local_bin else
+           ['docker', 'exec', '-i', '-e', 'CFDATA_PARENT_LEASE=1',
+            '--user', '65532:65532', 'cfdata', '/app/cfdata-challenge', '--challenge-probe'])
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(cmd, input=ep.encode(), capture_output=True, timeout=14, check=True, env=env)
+
+
 def dispatch(runtime, command, published=None):
     if command in ('', 'cfdata-export'):
         return published() if published else export(runtime)
@@ -242,12 +253,13 @@ def dispatch(runtime, command, published=None):
     generation, digest, nonce = match.groups()
     lease_dir = runtime / '.cfdata-leases'
     busy_mod = None
+    prio_token = None
     try:
         import cf_busy as busy_mod
     except ImportError:
         pass
     if busy_mod is not None:
-        busy_mod.request_fault_priority(lease_dir, ttl=18.0)
+        prio_token = busy_mod.request_fault_priority(lease_dir, ttl=18.0)
     try:
         with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -260,32 +272,25 @@ def dispatch(runtime, command, published=None):
             addr = ipaddress.IPv4Address(ip)
             if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
                 raise ValueError('invalid destination')
-        # Brief yield window (<=1.2s) if a background retest probe is finishing right now.
+        # Wait up to 0.8s for any preempted retest / hk-watch / nsb-scan socket (<=40ms abort) to release its lease.
         if busy_mod is not None:
-            deadline = time.time() + 1.2
-            while time.time() < deadline and busy_mod.lease_active(lease_dir, 'retest'):
-                time.sleep(0.2)
+            busy_mod.wait_for_background_yield(lease_dir, roles=('retest', 'hk-watch', 'nsb-scan'),
+                                               max_wait=0.8, poll=0.03)
             with busy_mod.acquire_lease(lease_dir, 'fault-check', ttl=16.0):
                 dl_start = time.time()
-                result = subprocess.run(
-                    ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
-                     '/app/cfdata-challenge', '--challenge-probe'],
-                    input=ep.encode(), capture_output=True, timeout=14, check=True)
+                result = run_challenge_exec(runtime, ep, {'CFDATA_PARENT_LEASE': '1'})
                 dl_end = time.time()
                 busy_mod.record_transfer_window(lease_dir, 'fault-check', dl_start, dl_end)
         else:
             dl_start = time.time()
-            result = subprocess.run(
-                ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
-                 '/app/cfdata-challenge', '--challenge-probe'],
-                input=ep.encode(), capture_output=True, timeout=14, check=True)
+            result = run_challenge_exec(runtime, ep)
             dl_end = time.time()
         row = json.loads(result.stdout)
         return json.dumps(dict(generation=int(generation), digest=digest, nonce=nonce,
                                startedAt=int(dl_start), checkedAt=int(dl_end), row=row)).encode()
     finally:
         if busy_mod is not None:
-            busy_mod.clear_fault_priority(lease_dir)
+            busy_mod.clear_fault_priority(lease_dir, prio_token)
 
 
 if __name__ == '__main__':

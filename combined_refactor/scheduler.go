@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 )
 
 const schedulerTimezone = "Asia/Shanghai"
+const scheduleRecoveryMaxAge = 75 * time.Minute
+const scheduleNextSlotMinGap = 12 * time.Minute
 
 type scheduleConfig struct {
 	Enabled       bool          `json:"enabled"`
@@ -48,10 +51,34 @@ type scheduleSaveRequest struct {
 	Token  string         `json:"token"`
 }
 
+type scheduleRunState struct {
+	Schema              int    `json:"schema"`
+	SlotKey             string `json:"slotKey"`
+	SlotUnix            int64  `json:"slotUnix"`
+	Status              string `json:"status"`
+	Phase               string `json:"phase,omitempty"`
+	Attempt             int    `json:"attempt"`
+	StartedAt           int64  `json:"startedAt"`
+	UpdatedAt           int64  `json:"updatedAt"`
+	InterruptedAt       int64  `json:"interruptedAt,omitempty"`
+	InterruptReason     string `json:"interruptReason,omitempty"`
+	LastError           string `json:"lastError,omitempty"`
+	PublishedGeneration int64  `json:"publishedGeneration,omitempty"`
+	BinarySHA256        string `json:"binarySha256,omitempty"`
+}
+
 type scheduleRuntime struct {
 	mu              sync.Mutex
 	config          scheduleConfig
 	running         bool
+	stopping        bool
+	activeSlot      string
+	activeSlotUnix  int64
+	activePhase     string
+	activeAttempt   int
+	activeStartedAt int64
+	activeCancel    context.CancelFunc
+	doneCh          chan struct{}
 	lastRun         time.Time
 	lastSuccess     time.Time
 	lastError       string
@@ -81,6 +108,144 @@ func schedulerBaseDir() string {
 
 func schedulerConfigPath() string { return filepath.Join(schedulerBaseDir(), "cfdata-schedule.json") }
 func schedulerTokenPath() string  { return filepath.Join(schedulerBaseDir(), "cfdata-schedule.token") }
+func schedulerStatePath() string {
+	return filepath.Join(schedulerBaseDir(), "cfdata-schedule-state.json")
+}
+
+func loadScheduleRunState(path string) (scheduleRunState, bool) {
+	var st scheduleRunState
+	raw, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(raw, &st) != nil || strings.TrimSpace(st.SlotKey) == "" {
+		return scheduleRunState{}, false
+	}
+	return st, true
+}
+
+func saveScheduleRunState(path string, st scheduleRunState) {
+	st.Schema = 1
+	st.UpdatedAt = time.Now().Unix()
+	st.BinarySHA256 = selfBinarySHA256()
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0755) != nil {
+		return
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".sched-state-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	if ce := tmp.Close(); err == nil {
+		err = ce
+	}
+	if err != nil {
+		return
+	}
+	_ = os.Chmod(name, 0600)
+	_ = os.Rename(name, path)
+}
+
+func readPublishedManifestMeta(dir string) (int64, string) {
+	raw, err := os.ReadFile(filepath.Join(dir, "cfdata-proxy-quality.json"))
+	if err != nil {
+		return 0, ""
+	}
+	var doc struct {
+		GeneratedAt  int64  `json:"generatedAt"`
+		ScheduleSlot string `json:"scheduleSlot"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return 0, ""
+	}
+	return doc.GeneratedAt, strings.TrimSpace(doc.ScheduleSlot)
+}
+
+func updateActiveSchedulePhase(phase string) {
+	officialScheduler.mu.Lock()
+	if !officialScheduler.running || officialScheduler.activeSlot == "" {
+		officialScheduler.mu.Unlock()
+		return
+	}
+	officialScheduler.activePhase = phase
+	st := scheduleRunState{
+		SlotKey:   officialScheduler.activeSlot,
+		SlotUnix:  officialScheduler.activeSlotUnix,
+		Status:    "in_flight",
+		Phase:     phase,
+		Attempt:   officialScheduler.activeAttempt,
+		StartedAt: officialScheduler.activeStartedAt,
+	}
+	officialScheduler.mu.Unlock()
+	saveScheduleRunState(schedulerStatePath(), st)
+}
+
+func shutdownScheduler(reason string, timeout time.Duration) {
+	officialScheduler.mu.Lock()
+	officialScheduler.stopping = true
+	cancel := officialScheduler.activeCancel
+	doneCh := officialScheduler.doneCh
+	running := officialScheduler.running
+	officialScheduler.mu.Unlock()
+	if !running || cancel == nil {
+		return
+	}
+	cancel()
+	if doneCh != nil && timeout > 0 {
+		select {
+		case <-doneCh:
+		case <-time.After(timeout):
+		}
+	}
+}
+
+func evaluateInterruptedScheduleRecovery(cfg scheduleConfig, baseDir string, now time.Time) (bool, scheduleRunState) {
+	statePath := filepath.Join(baseDir, "cfdata-schedule-state.json")
+	st, ok := loadScheduleRunState(statePath)
+	if !ok || (st.Status != "interrupted" && st.Status != "in_flight") {
+		return false, st
+	}
+	if st.Status == "in_flight" {
+		st.Status = "interrupted"
+		st.InterruptedAt = now.Unix()
+		if st.InterruptReason == "" {
+			st.InterruptReason = "unclean_container_or_process_restart"
+		}
+	}
+	pubGen, pubSlot := readPublishedManifestMeta(baseDir)
+	if st.PublishedGeneration > 0 || (pubSlot != "" && pubSlot == st.SlotKey) || (st.SlotUnix > 0 && pubGen >= st.SlotUnix) {
+		st.Status = "published"
+		if st.PublishedGeneration == 0 {
+			st.PublishedGeneration = pubGen
+		}
+		saveScheduleRunState(statePath, st)
+		fmt.Printf("[schedule] 中断批次 %s 已存在对应发布清单(gen=%d)，按代次去重跳过重复执行\n", st.SlotKey, st.PublishedGeneration)
+		return false, st
+	}
+	slotTime := time.Unix(st.SlotUnix, 0)
+	age := now.Sub(slotTime)
+	nextRun := nextScheduledRun(cfg, now)
+	untilNext := time.Duration(1<<62 - 1)
+	if !nextRun.IsZero() {
+		untilNext = nextRun.Sub(now)
+	}
+	if !cfg.Enabled || st.Attempt >= 2 || age < -time.Minute || age > scheduleRecoveryMaxAge || untilNext < scheduleNextSlotMinGap {
+		st.Status = "abandoned_stale"
+		st.InterruptReason = strings.Trim(st.InterruptReason+";outside_fresh_recovery_window", ";")
+		saveScheduleRunState(statePath, st)
+		fmt.Printf("[schedule] 中断批次 %s 超出新鲜恢复窗口或临近下一排期(age=%v untilNext=%v attempt=%d)，保留旧池兜底\n",
+			st.SlotKey, age.Round(time.Second), untilNext.Round(time.Second), st.Attempt)
+		return false, st
+	}
+	saveScheduleRunState(statePath, st)
+	return true, st
+}
 
 func scheduledGitHubToken(cfg scheduleConfig) string {
 	token, _ := loadGitHubTokenForFullRepo(cfg.GitHubRepo)
@@ -305,6 +470,13 @@ func startScheduler() {
 	cfg := officialScheduler.config
 	officialScheduler.mu.Unlock()
 	fmt.Printf("[schedule] enabled=%v times=%s timezone=%s\n", cfg.Enabled, strings.Join(cfg.Times, ","), schedulerTimezone)
+	if shouldRecover, st := evaluateInterruptedScheduleRecovery(cfg, schedulerBaseDir(), time.Now()); shouldRecover {
+		officialScheduler.mu.Lock()
+		officialScheduler.lastTriggerKey = st.SlotKey
+		officialScheduler.mu.Unlock()
+		fmt.Printf("[schedule] 检测到上次在途中断批次 %s (phase=%s reason=%s)，启动去重恢复执行\n", st.SlotKey, st.Phase, st.InterruptReason)
+		_ = startScheduledRunWithSlot("中断恢复", st.SlotKey, st.SlotUnix, st.Attempt+1)
+	}
 	safeGo("official-scheduler", nil, func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -318,9 +490,10 @@ func checkScheduledRun(now time.Time) {
 	localNow := now.In(schedulerLocation())
 	minute := localNow.Format("15:04")
 	triggerKey := localNow.Format("2006-01-02 15:04")
+	slotTime := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), localNow.Hour(), localNow.Minute(), 0, 0, schedulerLocation())
 	officialScheduler.mu.Lock()
 	cfg := officialScheduler.config
-	shouldRun := cfg.Enabled && !officialScheduler.running && officialScheduler.lastTriggerKey != triggerKey
+	shouldRun := cfg.Enabled && !officialScheduler.running && !officialScheduler.stopping && officialScheduler.lastTriggerKey != triggerKey
 	matched := false
 	for _, value := range cfg.Times {
 		if value == minute {
@@ -333,11 +506,22 @@ func checkScheduledRun(now time.Time) {
 	}
 	officialScheduler.mu.Unlock()
 	if shouldRun && matched {
-		startScheduledRun("定时触发")
+		_ = startScheduledRunWithSlot("定时触发", triggerKey, slotTime.Unix(), 1)
 	}
 }
 
 func startScheduledRun(reason string) error {
+	now := time.Now().In(schedulerLocation())
+	return startScheduledRunWithSlot(reason, now.Format("2006-01-02 15:04:05"), now.Unix(), 1)
+}
+
+func startScheduledRunWithSlot(reason, slotKey string, slotUnix int64, attempt int) error {
+	baseDir := schedulerBaseDir()
+	pubGen, pubSlot := readPublishedManifestMeta(baseDir)
+	if slotKey != "" && pubSlot == slotKey {
+		fmt.Printf("[schedule] 批次 %s 已发布清单(gen=%d)，跳过重复触发\n", slotKey, pubGen)
+		return nil
+	}
 	if anyTaskRunning() {
 		officialScheduler.mu.Lock()
 		officialScheduler.lastError = reason + "失败：已有任务正在运行"
@@ -345,33 +529,112 @@ func startScheduledRun(reason string) error {
 		return errors.New("已有任务正在运行，请等待完成后再试")
 	}
 	officialScheduler.mu.Lock()
-	if officialScheduler.running {
+	if officialScheduler.running || officialScheduler.stopping {
 		officialScheduler.mu.Unlock()
 		return errors.New("定时任务已经在运行")
 	}
 	cfg := officialScheduler.config
+	runCtx, runCancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	startedUnix := time.Now().Unix()
+	if attempt <= 0 {
+		attempt = 1
+	}
 	officialScheduler.running = true
+	officialScheduler.activeSlot = slotKey
+	officialScheduler.activeSlotUnix = slotUnix
+	officialScheduler.activePhase = "init"
+	officialScheduler.activeAttempt = attempt
+	officialScheduler.activeStartedAt = startedUnix
+	officialScheduler.activeCancel = runCancel
+	officialScheduler.doneCh = doneCh
 	officialScheduler.lastRun = time.Now()
 	officialScheduler.lastError = ""
 	officialScheduler.mu.Unlock()
+
+	saveScheduleRunState(schedulerStatePath(), scheduleRunState{
+		SlotKey:   slotKey,
+		SlotUnix:  slotUnix,
+		Status:    "in_flight",
+		Phase:     "init",
+		Attempt:   attempt,
+		StartedAt: startedUnix,
+	})
+
 	safeGo("scheduled-run", nil, func() {
-		err := runScheduledTask(cfg)
+		defer close(doneCh)
+		defer runCancel()
+		pubGenOut, err := runScheduledTaskWithContext(runCtx, cfg, slotKey)
+		interrupted := runCtx.Err() != nil
+
 		officialScheduler.mu.Lock()
+		phase := officialScheduler.activePhase
+		stopping := officialScheduler.stopping
 		officialScheduler.running = false
-		if err != nil {
+		officialScheduler.activeCancel = nil
+		officialScheduler.activeSlot = ""
+		if interrupted || stopping {
+			intReason := "signal_or_shutdown_during_" + firstNonEmpty(phase, "scan")
+			officialScheduler.lastError = "在途任务已安全中断并记录: " + intReason
+			officialScheduler.mu.Unlock()
+			saveScheduleRunState(schedulerStatePath(), scheduleRunState{
+				SlotKey:         slotKey,
+				SlotUnix:        slotUnix,
+				Status:          "interrupted",
+				Phase:           phase,
+				Attempt:         attempt,
+				StartedAt:       startedUnix,
+				InterruptedAt:   time.Now().Unix(),
+				InterruptReason: intReason,
+			})
+			fmt.Printf("[schedule] 检测到进程停止或升级信号，已显式记录中断 slot=%s phase=%s，保留既有清单兜底\n", slotKey, phase)
+			return
+		}
+		if err != nil && pubGenOut == 0 {
 			officialScheduler.lastError = err.Error()
+			officialScheduler.mu.Unlock()
+			saveScheduleRunState(schedulerStatePath(), scheduleRunState{
+				SlotKey:   slotKey,
+				SlotUnix:  slotUnix,
+				Status:    "failed",
+				Phase:     phase,
+				Attempt:   attempt,
+				StartedAt: startedUnix,
+				LastError: err.Error(),
+			})
 			fmt.Printf("[schedule] %s失败: %v\n", reason, err)
+			return
+		}
+		officialScheduler.lastSuccess = time.Now()
+		if err != nil {
+			officialScheduler.lastError = "清单已发布，附带导出警告: " + err.Error()
 		} else {
-			officialScheduler.lastSuccess = time.Now()
 			officialScheduler.lastError = ""
-			fmt.Printf("[schedule] %s完成\n", reason)
 		}
 		officialScheduler.mu.Unlock()
+		if pubGenOut == 0 {
+			pubGenOut, _ = readPublishedManifestMeta(baseDir)
+		}
+		lastErrStr := ""
+		if err != nil {
+			lastErrStr = err.Error()
+		}
+		saveScheduleRunState(schedulerStatePath(), scheduleRunState{
+			SlotKey:             slotKey,
+			SlotUnix:            slotUnix,
+			Status:              "published",
+			Phase:               "complete",
+			Attempt:             attempt,
+			StartedAt:           startedUnix,
+			LastError:           lastErrStr,
+			PublishedGeneration: pubGenOut,
+		})
+		fmt.Printf("[schedule] %s完成 slot=%s gen=%d\n", reason, slotKey, pubGenOut)
 	})
 	return nil
 }
 
-func runScheduledOfficial(cfg scheduleConfig) error {
+func runScheduledOfficial(ctx context.Context, cfg scheduleConfig) error {
 	token := scheduledGitHubToken(cfg)
 	if token == "" {
 		return errors.New("定时任务未配置 GitHub Token")
@@ -386,7 +649,7 @@ func runScheduledOfficial(cfg scheduleConfig) error {
 		ipType: cfg.IPType, threads: cfg.Threads, port: cfg.Port, delay: cfg.Delay,
 		dc: cfg.TargetDC, outFile: outFile, speedLimit: cfg.SpeedLimit, speedMin: cfg.SpeedMin,
 		speedURL: cfg.SpeedURL, lossMax: cfg.LossMax, officialQualified: true,
-		showProgress: false, noColor: true,
+		showProgress: false, noColor: true, taskCtx: ctx,
 		export: cliExportConfig{
 			Format: cfg.Format, Fields: "compact", GitHub: true, GitHubSet: true,
 			GHRepo: cfg.GitHubRepo, GHBranch: cfg.GitHubBranch, GHPath: cfg.GitHubPath,
@@ -397,20 +660,30 @@ func runScheduledOfficial(cfg scheduleConfig) error {
 }
 
 func runScheduledTask(cfg scheduleConfig) error {
+	_, err := runScheduledTaskWithContext(context.Background(), cfg, "")
+	return err
+}
+
+func runScheduledTaskWithContext(ctx context.Context, cfg scheduleConfig, slotKey string) (int64, error) {
 	if cfg.Mode == "nsb" {
-		return runScheduledNSB(cfg)
+		return runScheduledNSBWithContext(ctx, cfg, slotKey)
 	}
-	return runScheduledOfficial(cfg)
+	return 0, runScheduledOfficial(ctx, cfg)
 }
 
 func runScheduledNSB(cfg scheduleConfig) error {
+	_, err := runScheduledNSBWithContext(context.Background(), cfg, "")
+	return err
+}
+
+func runScheduledNSBWithContext(ctx context.Context, cfg scheduleConfig, slotKey string) (int64, error) {
 	token := scheduledGitHubToken(cfg)
 	if token == "" {
-		return errors.New("定时任务未配置 GitHub Token")
+		return 0, errors.New("定时任务未配置 GitHub Token")
 	}
 	parts := strings.Split(cfg.GitHubRepo, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return errors.New("定时任务 GitHub 仓库格式应为 owner/repo")
+		return 0, errors.New("定时任务 GitHub 仓库格式应为 owner/repo")
 	}
 	outFile := "scheduled-nsb-results." + cfg.Format
 	scheduledWorkers := cfg.SpeedTest
@@ -427,11 +700,14 @@ func runScheduledNSB(cfg scheduleConfig) error {
 		nsbSpeedMin: cfg.SpeedMin, nsbSpeedLimit: cfg.SpeedLimit,
 		wsProbe:      cfg.WSProbe,
 		showProgress: false, noColor: true,
+		taskCtx:      ctx,
+		scheduleSlot: slotKey,
 		export: cliExportConfig{
 			Format: cfg.Format, Fields: "compact", GitHub: true, GitHubSet: true,
 			GHRepo: cfg.GitHubRepo, GHBranch: cfg.GitHubBranch, GHPath: cfg.GitHubPath,
 			GHMessage: cfg.GitHubMessage, GHToken: token,
 		},
 	}
-	return runNSBCLI(cliCfg)
+	err := runNSBCLI(cliCfg)
+	return cliCfg.publishedGen, err
 }

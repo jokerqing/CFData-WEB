@@ -757,6 +757,7 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 	if resultLimit > 0 && resultLimit < total {
 		total = resultLimit
 	}
+	updateActiveSchedulePhase("l1_scan")
 	reportNSBProgress(session, "scan", 0, total, "扫描中")
 	wasCanceled := runNSBScanWorkers(ctx, len(expandedEntries), maxThreads, resultLimit, func(current int) {
 		reportNSBProgress(session, "scan", min(current, total), total, "扫描中")
@@ -828,6 +829,7 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 	session.sendWSMessage("nsb_scan_sorted", sortedScanRows)
 
 	if wsProbe.Enabled && !wasCanceled && ctx.Err() == nil {
+		updateActiveSchedulePhase("ws_probe")
 		session.sendWSMessage("log", fmt.Sprintf("开始真实 WebSocket 探测：%d 条记录，并发=%d，连续次数=%d，Host=%s，Path=%s", len(nsbResults), wsProbe.Workers, wsProbe.Attempts, wsProbe.Host, wsProbe.Path))
 		reportNSBProgress(session, "websocket", 0, len(nsbResults), "WebSocket 探测中")
 		probeCanceled := runNSBWebSocketProbes(ctx, nsbResults, wsProbe, func(completed, healthy int) {
@@ -889,6 +891,7 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 		completionMessage = "任务已手动终止，已整理当前扫描结果"
 	}
 	if !wasCanceled && ctx.Err() == nil && speedTest > 0 && speedLimit > 0 {
+		updateActiveSchedulePhase("l3_speed")
 		session.sendWSMessage("log", fmt.Sprintf("开始测速：%d 条记录，线程数=%d，目标上限=%d，测速阈值=%.2fMB/s", len(nsbResults), speedTest, speedLimit, speedMin))
 
 		reportNSBProgress(session, "speed", 0, speedLimit, "测速中")
@@ -928,27 +931,55 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 				failMutex.Unlock()
 			}
 		}, func(idx int) (float64, string) {
-			if proxyEnabled {
-				yieldForFaultPriority(l3Ctx, 12*time.Second)
+			if !proxyEnabled {
+				if candidates := proxyAlternatives[nsbResults[idx].ipAddr]; len(candidates) > 0 {
+					chosen, speed, speedErr := runProxySpeedAlternatives(l3Ctx, candidates, speedMin, func(candidate iptestResult) (float64, string) {
+						return runNSBDownloadSpeed(l3Ctx, candidate.ipAddr, candidate.port, enableTLS, speedURL, speedMin)
+					})
+					nsbResults[idx] = chosen
+					return speed, speedErr
+				}
+				res := &nsbResults[idx]
+				return runNSBDownloadSpeed(l3Ctx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
+			}
+			for attempt := 0; attempt < 3; attempt++ {
+				yieldForFaultPriority(l3Ctx, 15*time.Second)
 				if l3Ctx.Err() != nil {
 					return 0, "测速时间预算已到"
 				}
+				var preempted atomic.Bool
+				candCtx, stopPreempt := withFaultPreemption(l3Ctx, &preempted)
+				if preempted.Load() {
+					stopPreempt()
+					continue
+				}
 				release := acquireProxyLease("nsb-scan", 70*time.Second)
 				dlStart := time.Now()
-				defer func() {
-					recordProxyTransferWindow("nsb-scan", dlStart, time.Now())
-					release()
-				}()
-			}
-			if candidates := proxyAlternatives[nsbResults[idx].ipAddr]; len(candidates) > 0 {
-				chosen, speed, speedErr := runProxySpeedAlternatives(l3Ctx, candidates, speedMin, func(candidate iptestResult) (float64, string) {
-					return runNSBDownloadSpeed(l3Ctx, candidate.ipAddr, candidate.port, enableTLS, speedURL, speedMin)
-				})
-				nsbResults[idx] = chosen
+				var speed float64
+				var speedErr string
+				if candidates := proxyAlternatives[nsbResults[idx].ipAddr]; len(candidates) > 0 {
+					var chosen iptestResult
+					chosen, speed, speedErr = runProxySpeedAlternatives(candCtx, candidates, speedMin, func(candidate iptestResult) (float64, string) {
+						return runNSBDownloadSpeed(candCtx, candidate.ipAddr, candidate.port, enableTLS, speedURL, speedMin)
+					})
+					if !preempted.Load() {
+						nsbResults[idx] = chosen
+					}
+				} else {
+					res := &nsbResults[idx]
+					speed, speedErr = runNSBDownloadSpeed(candCtx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
+				}
+				dlEnd := time.Now()
+				stopPreempt()
+				release()
+				if preempted.Load() {
+					proxySpeedProofs.Delete(net.JoinHostPort(nsbResults[idx].ipAddr, strconv.Itoa(nsbResults[idx].port)))
+					continue
+				}
+				recordProxyTransferWindow("nsb-scan", dlStart, dlEnd)
 				return speed, speedErr
 			}
-			res := &nsbResults[idx]
-			return runNSBDownloadSpeed(l3Ctx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
+			return 0, "故障复核优先让行超时"
 		})
 		if speedCanceled && !l3BudgetHit.Load() {
 			wasCanceled = true
@@ -988,6 +1019,9 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 	}
 
 	latestProxyFunnel.Store(funnel)
+	if ctx.Err() != nil && strings.HasPrefix(outFile, "scheduled-nsb-results.") {
+		return
+	}
 	includeWS := wsProbe.Enabled
 	if err := writeNSBCSV(outFile, nsbResults, speedTest, compact, scanMode, includeWS); err != nil {
 		session.sendWSMessage("error", "导出 CSV 失败: "+err.Error())

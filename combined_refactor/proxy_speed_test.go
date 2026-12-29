@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -436,5 +437,97 @@ func TestSustainedDownloadRepeatedZeroTTFBRegressionAndLeaseArbitration(t *testi
 	}
 	if proxyWindowOverlapped("hk-watch", base.Add(7*time.Second), base.Add(10*time.Second)) {
 		t.Fatal("unexpected overlap outside fault-check window")
+	}
+}
+
+func TestSlotDeduplicationMonotonicGenerationFaultPreemptionAndScheduleRecovery(t *testing.T) {
+	t.Setenv("CFDATA_SOURCE_IP", "192.0.2.19")
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "cfdata-proxy-quality.json")
+	started := time.Now().Add(-2 * time.Second)
+	var rows []cliResultRow
+	for i := 1; i <= 3; i++ {
+		ip := fmt.Sprintf("104.16.%d.9", i)
+		ep := ip + ":443"
+		proof := proxySpeedProof{
+			Endpoint: ep, CheckedAt: time.Now().Unix(), MinimumMbps: 105,
+			Rows: make([]proxySpeedRound, proxySpeedRounds),
+		}
+		proxySpeedProofs.Store(ep, proof)
+		t.Cleanup(func() { proxySpeedProofs.Delete(ep) })
+		rows = append(rows, cliResultRow{
+			"ip": ip, "port": "443", "dc": "HKG", "loc": "HK",
+			"wsLatency": "950ms", "wsSuccessRate": "3/3",
+		})
+	}
+
+	// 1) Monotonic generation & slot deduplication: same slotKey can NEVER publish twice,
+	// and a newer slot strictly advances generatedAt even if wall-clock is behind prevGen.
+	futureGen := time.Now().Unix() + 100
+	if err := os.WriteFile(manifestPath, []byte(fmt.Sprintf(`{"generatedAt":%d,"scheduleSlot":"2026-12-29 20:10"}`, futureGen)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg1 := &cliConfig{speedURL: googleProxySpeedURL, nsbSpeedMin: 4, scheduleSlot: "2026-12-29 21:30", wsProbe: wsProbeConfig{Enabled: true, Attempts: 3, MaxLatencyMS: 1200}}
+	if err := writeProxySpeedManifest(cfg1, rows, started, manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if cfg1.publishedGen != futureGen+1 {
+		t.Fatalf("expected strictly monotonic generation %d, got %d", futureGen+1, cfg1.publishedGen)
+	}
+	cfgDup := &cliConfig{speedURL: googleProxySpeedURL, nsbSpeedMin: 4, scheduleSlot: "2026-12-29 21:30", wsProbe: wsProbeConfig{Enabled: true, Attempts: 3, MaxLatencyMS: 1200}}
+	if err := writeProxySpeedManifest(cfgDup, rows, started, manifestPath); err != errDuplicateScheduleSlot {
+		t.Fatalf("expected errDuplicateScheduleSlot, got %v", err)
+	}
+
+	// 2) Interrupted schedule recovery evaluation: fresh interrupted slot recovers once;
+	// already-published slot deduplicates; stale interrupted slot abandons safely.
+	schedCfg := scheduleConfig{Enabled: true, Times: []string{"02:30", "12:30", "19:25", "20:10", "21:30"}}
+	now := time.Date(2026, 12, 29, 21, 37, 25, 0, schedulerLocation())
+	slotUnix := time.Date(2026, 12, 29, 21, 30, 0, 0, schedulerLocation()).Unix()
+
+	freshDir := t.TempDir()
+	saveScheduleRunState(filepath.Join(freshDir, "cfdata-schedule-state.json"), scheduleRunState{
+		SlotKey: "2026-12-29 21:30", SlotUnix: slotUnix, Status: "in_flight", Phase: "l3_speed", Attempt: 1, StartedAt: slotUnix,
+	})
+	shouldRec, recState := evaluateInterruptedScheduleRecovery(schedCfg, freshDir, now)
+	if !shouldRec || recState.Status != "interrupted" {
+		t.Fatalf("expected fresh interrupted 21:30 slot to recover, got should=%v state=%+v", shouldRec, recState)
+	}
+
+	// Already published for same slot -> deduplicated skip
+	if err := os.WriteFile(filepath.Join(freshDir, "cfdata-proxy-quality.json"),
+		[]byte(fmt.Sprintf(`{"generatedAt":%d,"scheduleSlot":"2026-12-29 21:30"}`, slotUnix+500)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	shouldRecDup, dupState := evaluateInterruptedScheduleRecovery(schedCfg, freshDir, now)
+	if shouldRecDup || dupState.Status != "published" {
+		t.Fatalf("expected already-published slot to deduplicate, got should=%v state=%+v", shouldRecDup, dupState)
+	}
+
+	// Stale (>75m) interrupted slot -> abandoned safely preserving fallback pool
+	staleDir := t.TempDir()
+	saveScheduleRunState(filepath.Join(staleDir, "cfdata-schedule-state.json"), scheduleRunState{
+		SlotKey: "2026-12-29 19:25", SlotUnix: slotUnix - 7200, Status: "interrupted", Phase: "l3_speed", Attempt: 1,
+	})
+	shouldRecStale, staleState := evaluateInterruptedScheduleRecovery(schedCfg, staleDir, now)
+	if shouldRecStale || staleState.Status != "abandoned_stale" {
+		t.Fatalf("expected stale slot to abandon cleanly, got should=%v state=%+v", shouldRecStale, staleState)
+	}
+
+	// 3) 40ms cooperative fault preemption cancels an in-flight background context immediately
+	leaseDir := t.TempDir()
+	t.Setenv("CFDATA_LEASE_DIR", leaseDir)
+	var preempted atomic.Bool
+	pCtx, stop := withFaultPreemption(context.Background(), &preempted)
+	defer stop()
+	clearPrio := requestProxyFaultPriority(5 * time.Second)
+	defer clearPrio()
+	select {
+	case <-pCtx.Done():
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("withFaultPreemption did not cancel within 300ms of fault-priority request")
+	}
+	if !preempted.Load() {
+		t.Fatal("expected preempted=true")
 	}
 }
