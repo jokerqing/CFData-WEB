@@ -24,9 +24,17 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.select([a, b, c]), ([a, c], [b]))
 
     def test_too_slow_or_high_latency(self):
-        for speed, ms in [(59.99, 500), (99, 801), (60, 800)]:
+        for speed, ms in [(59.99, 500), (99, 1051), (60, 800)]:
             c = candidate("198.51.100.1", speed, ms)
             self.assertEqual(self.select([self.a, self.b, c]), ([self.a, self.b], [c]))
+        hk = candidate("198.51.100.1", 105, 1020)
+        self.assertEqual(self.select([self.a, self.b, hk]), ([self.a, hk], [self.b]))
+
+    def test_slow_handshakes_keep_original_fallback(self):
+        for n in (self.a, self.b, self.c):
+            n["wsAverageMilliseconds"] = 1150
+        self.assertEqual(self.select([self.a, self.b, self.c]),
+                         ([self.a, self.b], [self.c]))
 
     def test_score_floor_even_when_throughput_passes(self):
         self.a["minimumMbps"] = 130
@@ -46,12 +54,6 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.select([]), ([], []))
         self.assertEqual(self.select([self.a, self.b, self.c], max_count=1),
                          ([self.a], [self.b, self.c]))
-
-    def test_slow_handshakes_keep_original_fallback(self):
-        for n in (self.a, self.b, self.c):
-            n["wsAverageMilliseconds"] = 950
-        self.assertEqual(self.select([self.a, self.b, self.c]),
-                         ([self.a, self.b], [self.c]))
 
 
 if __name__ == "__main__":

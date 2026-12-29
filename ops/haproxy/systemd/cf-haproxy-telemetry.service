@@ -1,0 +1,15 @@
+[Unit]
+Description=Zero-traffic passive client throughput and TCP session telemetry for CF HAProxy
+After=network-online.target haproxy.service
+Wants=haproxy.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cf-haproxy-telemetry
+Restart=always
+RestartSec=5
+Nice=19
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

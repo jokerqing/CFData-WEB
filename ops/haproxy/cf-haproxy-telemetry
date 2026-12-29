@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""Zero-traffic passive client throughput, 3-layer attribution, BBR delivery-rate, and TCP reset telemetry."""
+import csv
+from datetime import datetime, timedelta, timezone
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import time
+
+DIR = Path('/var/lib/cf-haproxy')
+OUT_FILE = DIR / 'client-telemetry.json'
+STATUS_FILE = DIR / 'status.json'
+CONFIG = Path('/etc/haproxy/haproxy.cfg')
+LOCK_FILE = Path('/run/lock/cf-haproxy-telemetry.lock')
+ADMIN_SOCK = '/run/haproxy/admin.sock'
+BACKEND = 'cloudflare_nodes'
+LOCAL = timezone(timedelta(hours=8))
+
+POLL_INTERVAL = 2.0
+ACTIVE_MIN_MBPS = 10.0
+AGGREGATE_MIN_MBPS = 1.0
+TRANSFER_FLOOR_MBPS = 0.5
+ACTIVE_SLOT_MIN_BYTES = 125_000  # ~0.5 Mbps over 2s poll; ignores idle keepalive bytes
+BURST_MIN_BYTES = 10_000_000
+MAX_POLL_DT_SEC = 15.0
+MAX_SAMPLES_PER_BUCKET = 3600
+KEEP_DAYS = 14
+
+SESS_RE = re.compile(
+    r'cf_sess\s+bytes_out=(\d+)\s+bytes_in=(\d+)\s+dur_ms=(-?\d+)'
+    r'\s+conn_ms=(-?\d+)\s+wait_ms=(-?\d+)\s+srv=([^\s/]+)/([^\s]+)'
+    r'\s+term=([A-Za-z-]{1,4})\s+act=[^\s]+\s+retries=(\d+)'
+)
+BBR_RATE_RE = re.compile(r'\bdelivery_rate\s+(\d+)(K|M|G)?bps\b')
+
+LIMITATIONS = {
+    'backendAggregateActive': (
+        '2s HAProxy BACKEND byte-delta windows >= 1.0 Mbps across all concurrent streams; '
+        'multi-connection concurrency sums rates, and under HAProxy mode tcp + option splice-auto '
+        'kernel zero-copy splice flushes bout at stream close into one 2s poll, so use singleConnectionSessions '
+        'for authoritative WAN per-connection throughput.'
+    ),
+    'singleConnectionSessions': (
+        'Authoritative per-connection closed TCP session rates from HAProxy cf_sess logs (bytes_out / transfer_time); '
+        'immune to kernel splice-auto counter batching, though excludes unclosed in-flight tunnels and can be '
+        'diluted by long-lived WebSocket idle intervals.'
+    ),
+    'singleTransferEpisodes10MB': (
+        'Contiguous single-connection (activeConns <= 1) transfer episodes at >= 0.5 Mbps totaling >= 10 MB, '
+        'scored by total_bytes * 8 / total_duration from show stat bout; when option splice-auto is active on '
+        'mode tcp, short closed streams flush bout in a single 2s poll, whereas non-spliced or multi-poll streams '
+        'accumulate across all active 2s windows.'
+    ),
+    'bbrDelivery': (
+        'Kernel TCP BBR delivery_rate on local :443 sockets; reflects LAN bridge capacity when downstream '
+        'proxy hop is on the same host/bridge and is diagnostic-only.'
+    ),
+}
+
+
+def is_peak(ts: float) -> bool:
+    return 19 <= datetime.fromtimestamp(ts, LOCAL).hour < 23
+
+
+def day_key(ts: float) -> str:
+    return datetime.fromtimestamp(ts, LOCAL).date().isoformat()
+
+
+def next_period_boundary(ts: float) -> float | None:
+    """Return earliest 00:00, 19:00, or 23:00 CST boundary strictly after ts (within 24h)."""
+    dt = datetime.fromtimestamp(ts, LOCAL)
+    base = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    candidates = [
+        base + timedelta(hours=19),
+        base + timedelta(hours=23),
+        base + timedelta(days=1),
+    ]
+    after = [c.timestamp() for c in candidates if c.timestamp() > ts + 1e-6]
+    return min(after) if after else None
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def query_stat_raw(sock_path: str = ADMIN_SOCK) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(sock_path)
+        s.sendall(b'show stat\n')
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            chunk = s.recv(16384)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b''.join(chunks).decode('utf-8', errors='replace')
+    finally:
+        s.close()
+
+
+def parse_stat_csv(raw: str, backend: str = BACKEND) -> dict:
+    backend_row = None
+    servers = {}
+    reader = csv.DictReader(io.StringIO(raw.lstrip('# ')))
+    for row in reader:
+        if row.get('pxname') != backend:
+            continue
+        sv = (row.get('svname') or '').strip()
+        if not sv or sv == 'FRONTEND':
+            continue
+        entry = {
+            'bout': int(row.get('bout') or 0),
+            'bin': int(row.get('bin') or 0),
+            'scur': int(row.get('scur') or 0),
+            'stot': int(row.get('stot') or 0),
+            'econ': int(row.get('econ') or 0),
+            'eresp': int(row.get('eresp') or 0),
+            'wretr': int(row.get('wretr') or 0),
+            'wredis': int(row.get('wredis') or 0),
+            'status': (row.get('status') or '').strip(),
+        }
+        if sv == 'BACKEND':
+            backend_row = entry
+        else:
+            servers[sv] = entry
+    return {'backend': backend_row, 'servers': servers}
+
+
+def parse_backend_endpoints(cfg_text: str, backend: str = BACKEND) -> dict[str, str]:
+    mapping = {}
+    in_backend = False
+    for raw in cfg_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if re.match(r'^(frontend|backend|listen|global|defaults|resolvers)\b', line):
+            in_backend = (line == f'backend {backend}')
+            continue
+        if in_backend and line.startswith('server '):
+            parts = line.split()
+            if len(parts) >= 3 and ':' in parts[2]:
+                mapping[parts[1]] = parts[2]
+    return mapping
+
+
+def parse_bbr_rates(ss_text: str, local_suffix: str = ':443') -> list[float]:
+    """Extract kernel TCP delivery_rate (in Mbps) for active downstream :443 sockets."""
+    rates = []
+    lines = ss_text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith((' ', '\t', 'Recv-Q', 'State')):
+            continue
+        parts = line.split()
+        if len(parts) >= 4 and ':' in parts[2]:
+            local_ep = parts[2] if ':' in parts[2] and not parts[0].isalpha() else (parts[3] if len(parts) >= 5 else '')
+            if local_suffix and not local_ep.endswith(local_suffix):
+                continue
+            detail = lines[idx + 1] if idx + 1 < len(lines) and lines[idx + 1].startswith((' ', '\t')) else ''
+            if 'data_segs_out:' in detail:
+                m_segs = re.search(r'\bdata_segs_out:(\d+)\b', detail)
+                if m_segs and int(m_segs.group(1)) < 50:
+                    continue
+            m = BBR_RATE_RE.search(detail) or BBR_RATE_RE.search(line)
+            if m:
+                val = float(m.group(1))
+                unit = m.group(2) or ''
+                mult = {'K': 1e3, 'M': 1e6, 'G': 1e9}.get(unit, 1.0)
+                mbps = val * mult / 1e6
+                if 1.0 <= mbps <= 10000.0:
+                    rates.append(round(mbps, 2))
+    return rates
+
+
+def sample_bbr_mbps(_endpoints: set[str] | None = None) -> float | None:
+    try:
+        p = subprocess.run(['ss', '-tin', 'state', 'established', '( sport = :443 )'],
+                           capture_output=True, text=True, timeout=1.5)
+        if p.returncode != 0:
+            return None
+        rates = parse_bbr_rates(p.stdout, ':443')
+        return round(max(rates), 2) if rates else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_cf_sess_line(line: str) -> dict | None:
+    m = SESS_RE.search(line)
+    if not m:
+        return None
+    b_out, b_in, dur_ms, conn_ms, wait_ms, bk, srv, term, retries = m.groups()
+    if bk != BACKEND:
+        return None
+    bytes_out = int(b_out)
+    dur = int(dur_ms)
+    xfer_ms = max(1, dur - max(0, int(conn_ms)) - max(0, int(wait_ms)))
+    mbps = round(bytes_out * 8.0 / 1e6 / (xfer_ms / 1000.0), 2) if bytes_out > 0 and dur > 0 else 0.0
+    return {
+        'bytesOut': bytes_out,
+        'bytesIn': int(b_in),
+        'durMs': dur,
+        'xferMs': xfer_ms,
+        'idleOrSetupMs': max(0, dur - xfer_ms),
+        'srv': srv,
+        'term': term,
+        'retries': int(retries),
+        'mbps': mbps,
+    }
+
+
+def quantile(sorted_vals: list[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    idx = min(len(sorted_vals) - 1, max(0, int(round((len(sorted_vals) - 1) * q))))
+    return round(sorted_vals[idx], 2)
+
+
+def summarize_rates(values: list[float]) -> dict:
+    if not values:
+        return {
+            'samples': 0, 'medianMbps': None, 'p75Mbps': None, 'p90Mbps': None,
+            'maxMbps': None, 'at100Count': 0, 'at50Count': 0, 'below20Count': 0,
+        }
+    xs = sorted(values)
+    return {
+        'samples': len(xs),
+        'medianMbps': round(median(xs), 2),
+        'p75Mbps': quantile(xs, 0.75),
+        'p90Mbps': quantile(xs, 0.90),
+        'maxMbps': round(xs[-1], 2),
+        'at100Count': sum(v >= 100.0 for v in xs),
+        'at50Count': sum(v >= 50.0 for v in xs),
+        'below20Count': sum(v < 20.0 for v in xs),
+    }
+
+
+def empty_quality() -> dict:
+    return {
+        'counterResets': 0,
+        'generationChanges': 0,
+        'crossPeriodSplits': 0,
+        'missingGaps': 0,
+        'missingGapSeconds': 0.0,
+        'collectionFailures': 0,
+        'failuresBySource': {},
+        'hasMissingData': False,
+    }
+
+
+def empty_bucket() -> dict:
+    return {
+        'totalBytesOut': 0,
+        'aggregateActiveSamples': [],
+        'multiConnWindows': 0,
+        'activeMbpsSamples': [],
+        'bbrMbpsSamples': [],
+        'singleEpisodeMeanSamples': [],
+        'singleEpisodePeakSamples': [],
+        'allEpisodeMeanSamples': [],
+        'allEpisodePeakSamples': [],
+        'multiConnEpisodes': 0,
+        'largeSessionSamples': [],
+        'sessionsClosed': 0,
+        'openConcurrentMax': 0,
+        'terminations': {},
+        'perSlotBytes': {},
+        'quality': empty_quality(),
+    }
+
+
+def _ensure_bucket_fields(b: dict) -> dict:
+    defaults = empty_bucket()
+    for k, v in defaults.items():
+        if k not in b:
+            b[k] = dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)
+    q_defaults = empty_quality()
+    for k, v in q_defaults.items():
+        if k not in b['quality']:
+            b['quality'][k] = dict(v) if isinstance(v, dict) else v
+    return b
+
+
+def render_bucket(raw_b: dict) -> dict:
+    b = _ensure_bucket_fields(raw_b)
+    terms = dict(b.get('terminations', {}))
+    client_resets = sum(terms.get(k, 0) for k in ('CD', 'cD', 'CH', 'cH', 'CR', 'cR'))
+    server_resets = sum(terms.get(k, 0) for k in ('SD', 'sD', 'SH', 'sH', 'SC', 'sC', 'SR', 'sR'))
+    per_slot_mb = {
+        k: round(v / 1e6, 2) for k, v in sorted(b.get('perSlotBytes', {}).items()) if v > 0
+    }
+    bbr_xs = sorted(b.get('bbrMbpsSamples', []))
+
+    agg_summary = dict(
+        summarize_rates(b.get('aggregateActiveSamples', [])),
+        multiConnWindows=int(b.get('multiConnWindows', 0)),
+        thresholdMbps=AGGREGATE_MIN_MBPS,
+    )
+    single_episodes = {
+        'mean': summarize_rates(b.get('singleEpisodeMeanSamples', [])),
+        'peak2s': summarize_rates(b.get('singleEpisodePeakSamples', [])),
+        'floorMbps': TRANSFER_FLOOR_MBPS,
+        'minBytes': BURST_MIN_BYTES,
+    }
+    backend_episodes = {
+        'mean': summarize_rates(b.get('allEpisodeMeanSamples', [])),
+        'peak2s': summarize_rates(b.get('allEpisodePeakSamples', [])),
+        'multiConnEpisodes': int(b.get('multiConnEpisodes', 0)),
+        'floorMbps': TRANSFER_FLOOR_MBPS,
+        'minBytes': BURST_MIN_BYTES,
+    }
+    single_sessions = {
+        'total': b.get('sessionsClosed', 0),
+        'large10MB': summarize_rates(b.get('largeSessionSamples', [])),
+        'clientAbortsOrTimeouts': client_resets,
+        'serverErrorsOrTimeouts': server_resets,
+        'terminations': terms,
+        'notes': {
+            'unclosedInFlightExcluded': True,
+            'longConnectionIdleDilutionPossible': True,
+        },
+    }
+    q = dict(b.get('quality', {}))
+    q['missingGapSeconds'] = round(float(q.get('missingGapSeconds', 0.0)), 2)
+
+    return {
+        'totalClientMB': round(b.get('totalBytesOut', 0) / 1e6, 2),
+        # Layer 1: Backend aggregate active windows (all concurrent connections combined)
+        'backendAggregateActive': agg_summary,
+        # Layer 2: Per-connection closed TCP session throughput (cf_sess log)
+        'singleConnectionSessions': single_sessions,
+        # Layer 3: Single-connection contiguous transfer episodes (>= 0.5 Mbps floor, >= 10 MB)
+        'singleTransferEpisodes10MB': single_episodes,
+        'backendTransferEpisodes10MB': backend_episodes,
+        # Legacy-compatible views
+        'activeWindows2s': summarize_rates(b.get('activeMbpsSamples', [])),
+        'sustainedBursts10MB': {
+            'mean': single_episodes['mean'],
+            'peak2s': single_episodes['peak2s'],
+        },
+        'bbrDelivery': {
+            'samples': len(bbr_xs),
+            'medianMbps': round(median(bbr_xs), 2) if bbr_xs else None,
+            'maxMbps': round(bbr_xs[-1], 2) if bbr_xs else None,
+            'diagnosticOnly': True,
+        },
+        'closedSessions': single_sessions,
+        'perSlotMB': per_slot_mb,
+        'dataQuality': q,
+    }
+
+
+class TelemetryTracker:
+    def __init__(self, state: dict | None = None):
+        self.days: dict[str, dict] = {}
+        if state and isinstance(state.get('_rawDays'), dict):
+            for d, obj in state['_rawDays'].items():
+                if isinstance(obj, dict):
+                    self.days[d] = {
+                        'allDay': _ensure_bucket_fields(dict(obj.get('allDay') or {})),
+                        'peak': _ensure_bucket_fields(dict(obj.get('peak') or {})),
+                    }
+        self.prev_ts: float | None = None
+        self.prev_stat: dict | None = None
+        self.episode: dict | None = None
+        self.last_source_gen: int | None = (state or {}).get('_lastSourceGen')
+        self.journal_cursor: str | None = (state or {}).get('_journalCursor')
+
+    def _buckets(self, ts: float) -> list[dict]:
+        d = day_key(ts)
+        if d not in self.days:
+            self.days[d] = {'allDay': empty_bucket(), 'peak': empty_bucket()}
+            if len(self.days) > KEEP_DAYS:
+                for old_k in sorted(self.days)[:len(self.days) - KEEP_DAYS]:
+                    self.days.pop(old_k, None)
+        day_obj = self.days[d]
+        targets = [_ensure_bucket_fields(day_obj['allDay'])]
+        if is_peak(ts):
+            targets.append(_ensure_bucket_fields(day_obj['peak']))
+        return targets
+
+    @staticmethod
+    def _append_bounded(lst: list[float], val: float) -> None:
+        if len(lst) >= MAX_SAMPLES_PER_BUCKET:
+            del lst[:len(lst) - MAX_SAMPLES_PER_BUCKET + 1]
+        lst.append(round(val, 2))
+
+    def _close_episode(self) -> None:
+        if not self.episode:
+            return
+        ep = self.episode
+        self.episode = None
+        if ep['bytes'] >= BURST_MIN_BYTES and ep['dur'] > 0:
+            mean_mbps = ep['bytes'] * 8.0 / 1e6 / ep['dur']
+            peak_mbps = ep['peakMbps']
+            is_single = ep.get('maxConns', 1) <= 1
+            for b in self._buckets(ep['startedAt']):
+                self._append_bounded(b['allEpisodeMeanSamples'], mean_mbps)
+                self._append_bounded(b['allEpisodePeakSamples'], peak_mbps)
+                if is_single:
+                    self._append_bounded(b['singleEpisodeMeanSamples'], mean_mbps)
+                    self._append_bounded(b['singleEpisodePeakSamples'], peak_mbps)
+                else:
+                    b['multiConnEpisodes'] = int(b.get('multiConnEpisodes', 0)) + 1
+
+    # Backward-compatible alias for clean shutdown
+    def _close_burst(self) -> None:
+        self._close_episode()
+
+    def note_generation(self, ts: float, source_gen: int) -> None:
+        if not source_gen or source_gen <= 0:
+            return
+        if self.last_source_gen is not None and int(source_gen) != int(self.last_source_gen):
+            self._close_episode()
+            for b in self._buckets(ts):
+                b['quality']['generationChanges'] += 1
+        self.last_source_gen = int(source_gen)
+
+    def note_collection_error(self, ts: float, source: str = 'stat') -> None:
+        self._close_episode()
+        for b in self._buckets(ts):
+            q = b['quality']
+            q['collectionFailures'] += 1
+            by_src = q.setdefault('failuresBySource', {})
+            by_src[source] = int(by_src.get(source, 0)) + 1
+            q['hasMissingData'] = True
+
+    @staticmethod
+    def _estimate_active_conns(stat: dict, prev_srvs: dict, delta_bout: int) -> int:
+        bk = stat.get('backend') or {}
+        srvs = stat.get('servers') or {}
+        active_conns = 0
+        active_slots = 0
+        for sv, srow in srvs.items():
+            ps = prev_srvs.get(sv)
+            if ps and srow['bout'] >= ps['bout']:
+                sb_delta = srow['bout'] - ps['bout']
+                if sb_delta >= ACTIVE_SLOT_MIN_BYTES:
+                    active_slots += 1
+                    active_conns += max(1, int(srow.get('scur') or 0))
+        if active_slots > 0:
+            return max(active_slots, active_conns)
+        if delta_bout > 0:
+            return max(1, int(bk.get('scur') or 0))
+        return int(bk.get('scur') or 0)
+
+    def _apply_interval(self, t_start: float, t_end: float, delta_bout: int,
+                        slot_deltas: dict[str, int], active_conns: int,
+                        bbr_sampler=None, endpoints: set[str] | None = None) -> float | None:
+        dt = t_end - t_start
+        if dt <= 0:
+            return None
+        mid_ts = 0.5 * (t_start + t_end)
+        buckets = self._buckets(mid_ts)
+        for b in buckets:
+            b['totalBytesOut'] += delta_bout
+            b['openConcurrentMax'] = max(int(b.get('openConcurrentMax', 0)), active_conns)
+            for sv, sb_delta in slot_deltas.items():
+                if sb_delta > 0:
+                    b['perSlotBytes'][sv] = b['perSlotBytes'].get(sv, 0) + sb_delta
+
+        rate_mbps = delta_bout * 8.0 / 1e6 / dt
+        if rate_mbps >= AGGREGATE_MIN_MBPS:
+            for b in buckets:
+                self._append_bounded(b['aggregateActiveSamples'], rate_mbps)
+                if active_conns > 1:
+                    b['multiConnWindows'] = int(b.get('multiConnWindows', 0)) + 1
+
+        if rate_mbps >= ACTIVE_MIN_MBPS:
+            for b in buckets:
+                self._append_bounded(b['activeMbpsSamples'], rate_mbps)
+            if bbr_sampler is not None:
+                bbr = bbr_sampler(endpoints or set())
+                if bbr is not None and bbr > 0:
+                    for b in buckets:
+                        self._append_bounded(b['bbrMbpsSamples'], bbr)
+
+        if rate_mbps >= TRANSFER_FLOOR_MBPS:
+            if self.episode is None:
+                self.episode = {
+                    'startedAt': t_start,
+                    'bytes': delta_bout,
+                    'dur': dt,
+                    'peakMbps': rate_mbps,
+                    'maxConns': max(1, active_conns),
+                }
+            else:
+                self.episode['bytes'] += delta_bout
+                self.episode['dur'] += dt
+                self.episode['peakMbps'] = max(self.episode['peakMbps'], rate_mbps)
+                self.episode['maxConns'] = max(self.episode.get('maxConns', 1), max(1, active_conns))
+        else:
+            self._close_episode()
+        return rate_mbps
+
+    def step_stat(self, ts: float, stat: dict, bbr_sampler=None, endpoints: set[str] | None = None) -> float | None:
+        bk = stat.get('backend')
+        if not bk:
+            self.note_collection_error(ts, 'missing_backend')
+            return None
+        rate_mbps = None
+        if self.prev_ts is not None and self.prev_stat is not None:
+            dt = ts - self.prev_ts
+            prev_bk = self.prev_stat.get('backend') or {}
+            prev_srvs = self.prev_stat.get('servers') or {}
+            delta_bout = bk['bout'] - prev_bk.get('bout', bk['bout'])
+            slot_reset = any(
+                srow['bout'] < prev_srvs[sv]['bout']
+                for sv, srow in (stat.get('servers') or {}).items()
+                if sv in prev_srvs
+            )
+
+            if delta_bout < 0 or slot_reset:
+                # HAProxy reload/restart counter reset
+                self._close_episode()
+                for b in self._buckets(ts):
+                    b['quality']['counterResets'] += 1
+            elif dt > MAX_POLL_DT_SEC:
+                # Missed polling gap (> 15s)
+                self._close_episode()
+                for b in self._buckets(ts):
+                    b['quality']['missingGaps'] += 1
+                    b['quality']['missingGapSeconds'] += dt
+                    b['quality']['hasMissingData'] = True
+            elif dt >= 0.5:
+                slot_deltas = {}
+                for sv, srow in (stat.get('servers') or {}).items():
+                    ps = prev_srvs.get(sv)
+                    if ps and srow['bout'] >= ps['bout']:
+                        diff = srow['bout'] - ps['bout']
+                        if diff > 0:
+                            slot_deltas[sv] = diff
+                active_conns = self._estimate_active_conns(stat, prev_srvs, delta_bout)
+
+                boundary = next_period_boundary(self.prev_ts)
+                if boundary is not None and self.prev_ts < boundary < ts:
+                    # Split interval cleanly across 19:00 / 23:00 / 00:00 CST period boundary
+                    frac1 = (boundary - self.prev_ts) / dt
+                    b1 = int(round(delta_bout * frac1))
+                    b2 = max(0, delta_bout - b1)
+                    s1 = {sv: int(round(v * frac1)) for sv, v in slot_deltas.items()}
+                    s2 = {sv: max(0, v - s1[sv]) for sv, v in slot_deltas.items()}
+                    self._apply_interval(self.prev_ts, boundary, b1, s1, active_conns, bbr_sampler, endpoints)
+                    self._close_episode()
+                    for side_ts in (self.prev_ts, ts):
+                        for b in self._buckets(side_ts):
+                            b['quality']['crossPeriodSplits'] += 1
+                    rate_mbps = self._apply_interval(boundary, ts, b2, s2, active_conns, bbr_sampler, endpoints)
+                else:
+                    if (day_key(self.prev_ts), is_peak(self.prev_ts)) != (day_key(ts), is_peak(ts)):
+                        self._close_episode()
+                        for b in self._buckets(ts):
+                            b['quality']['crossPeriodSplits'] += 1
+                    rate_mbps = self._apply_interval(
+                        self.prev_ts, ts, delta_bout, slot_deltas, active_conns, bbr_sampler, endpoints
+                    )
+            else:
+                self._close_episode()
+
+        self.prev_ts = ts
+        self.prev_stat = stat
+        return round(rate_mbps, 2) if rate_mbps is not None else None
+
+    def ingest_sess_lines(self, ts: float, lines: list[str]) -> int:
+        count = 0
+        for line in lines:
+            parsed = parse_cf_sess_line(line)
+            if not parsed:
+                continue
+            count += 1
+            for b in self._buckets(ts):
+                b['sessionsClosed'] += 1
+                term = parsed['term']
+                b['terminations'][term] = b['terminations'].get(term, 0) + 1
+                if parsed['bytesOut'] >= BURST_MIN_BYTES and parsed['mbps'] > 0:
+                    self._append_bounded(b['largeSessionSamples'], parsed['mbps'])
+        return count
+
+    def poll_journal(self, ts: float) -> int:
+        cmd = ['journalctl', '-u', 'haproxy', '--no-pager', '-o', 'cat', '--show-cursor']
+        if self.journal_cursor:
+            cmd.extend(['--after-cursor', self.journal_cursor])
+        else:
+            cmd.extend(['-n', '200'])
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+            if p.returncode != 0:
+                self.note_collection_error(ts, 'journal')
+                return 0
+            lines = p.stdout.splitlines()
+            cursor = None
+            body = []
+            for ln in lines:
+                if ln.startswith('-- cursor: '):
+                    cursor = ln[len('-- cursor: '):].strip()
+                elif 'cf_sess ' in ln:
+                    body.append(ln)
+            if cursor:
+                self.journal_cursor = cursor
+            return self.ingest_sess_lines(ts, body)
+        except (OSError, subprocess.SubprocessError):
+            self.note_collection_error(ts, 'journal')
+            return 0
+
+    def export(self, now_ts: float, source_gen: int = 0) -> dict:
+        if source_gen:
+            self.note_generation(now_ts, source_gen)
+        rendered = {
+            d: {'peak': render_bucket(v['peak']), 'allDay': render_bucket(v['allDay'])}
+            for d, v in sorted(self.days.items())
+        }
+        return {
+            'schema': 2,
+            'ok': True,
+            'updatedAt': datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
+            'localDate': day_key(now_ts),
+            'inPeakWindow': is_peak(now_ts),
+            'sourceGeneratedAt': source_gen or (self.last_source_gen or 0),
+            'activeThresholdMbps': ACTIVE_MIN_MBPS,
+            'aggregateThresholdMbps': AGGREGATE_MIN_MBPS,
+            'episodeFloorMbps': TRANSFER_FLOOR_MBPS,
+            'burstMinBytes': BURST_MIN_BYTES,
+            'limitations': LIMITATIONS,
+            'daily': rendered,
+            '_journalCursor': self.journal_cursor,
+            '_lastSourceGen': self.last_source_gen,
+            '_rawDays': self.days,
+        }
+
+
+def load_existing(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def print_public_status(path: Path = OUT_FILE) -> int:
+    data = load_existing(path)
+    if not data:
+        print(json.dumps({'ok': False, 'reason': 'no_telemetry_yet'}))
+        return 1
+    public = {k: v for k, v in data.items() if not k.startswith('_')}
+    print(json.dumps(public, indent=2))
+    return 0
+
+
+def read_source_gen() -> int:
+    try:
+        return int(json.loads(STATUS_FILE.read_text()).get('sourceGeneratedAt') or 0)
+    except Exception:
+        return 0
+
+
+def main() -> int:
+    if '--status' in sys.argv:
+        return print_public_status()
+    DIR.mkdir(parents=True, exist_ok=True)
+    once = '--once' in sys.argv
+    with LOCK_FILE.open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if once else 0))
+        except BlockingIOError:
+            return 0
+        tracker = TelemetryTracker(load_existing(OUT_FILE))
+        running = True
+
+        def stop(_sig, _frame):
+            nonlocal running
+            running = False
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+
+        last_persist = 0.0
+        last_journal = 0.0
+
+        while running:
+            now = time.time()
+            cur_gen = read_source_gen()
+            if cur_gen:
+                tracker.note_generation(now, cur_gen)
+            try:
+                cfg_text = CONFIG.read_text() if CONFIG.exists() else ''
+                ep_map = parse_backend_endpoints(cfg_text)
+                raw_stat = query_stat_raw()
+                stat = parse_stat_csv(raw_stat)
+                up_eps = {
+                    ep_map[sv] for sv, s in (stat.get('servers') or {}).items()
+                    if sv in ep_map and s.get('status', '').startswith('UP')
+                }
+                tracker.step_stat(now, stat, bbr_sampler=sample_bbr_mbps, endpoints=up_eps)
+            except Exception:
+                tracker.note_collection_error(now, 'stat')
+
+            if now - last_journal >= 30.0 or once:
+                tracker.poll_journal(now)
+                last_journal = now
+
+            if now - last_persist >= 10.0 or once:
+                payload = tracker.export(now, cur_gen)
+                atomic_write(OUT_FILE, json.dumps(payload, separators=(',', ':')) + '\n', 0o600)
+                last_persist = now
+
+            if once:
+                break
+            elapsed = time.time() - now
+            time.sleep(max(0.2, POLL_INTERVAL - elapsed))
+
+        tracker._close_burst()
+        now = time.time()
+        payload = tracker.export(now, read_source_gen())
+        atomic_write(OUT_FILE, json.dumps(payload, separators=(',', ':')) + '\n', 0o600)
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

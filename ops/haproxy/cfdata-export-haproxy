@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-import ipaddress, json, math, sys, time
-import fcntl, hashlib, os, re, subprocess
+import fcntl, hashlib, ipaddress, json, math, os, re, subprocess, sys, time
 from pathlib import Path
 
 APAC_COUNTRIES = {'HK', 'SG', 'JP', 'KR', 'TW', 'MO', 'MY', 'TH', 'VN', 'PH', 'ID', 'AU', 'NZ', 'IN'}
@@ -16,6 +15,9 @@ CF_OFFICIAL_V4 = [
         '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
     )
 ]
+HK_OFFICIAL_EXPORT_QUOTA = 6
+PRIMARY_MAX_WS_MS = 1050
+
 
 def is_cf_official(ep):
     try:
@@ -24,6 +26,15 @@ def is_cf_official(ep):
     except Exception:
         return False
 
+
+def l3_median_mbps(n):
+    rows = n.get('rows') or []
+    if not rows:
+        return float(n.get('minimumMbps', 0))
+    speeds = sorted(float(r.get('mbps', 0)) for r in rows)
+    return speeds[len(speeds) // 2]
+
+
 def classify_region(dc, country):
     if country in APAC_COUNTRIES or dc in APAC_DCS:
         return 'apac'
@@ -31,10 +42,19 @@ def classify_region(dc, country):
         return 'us'
     return 'other'
 
-def load_region_tags(path):
+
+def load_region_tags(path, generated_at=None):
     tags = {}
     if not path.exists():
         return tags
+    if generated_at is not None:
+        try:
+            # Guard against reading an outdated tag file from a stale generation.
+            mtime = path.stat().st_mtime
+            if mtime < float(generated_at) - 3600:
+                return tags
+        except OSError:
+            return tags
     text = path.read_text(encoding='utf-8', errors='ignore').lstrip('\ufeff')
     for line in text.splitlines():
         line = line.strip()
@@ -51,6 +71,28 @@ def load_region_tags(path):
         country = country.strip().upper()
         tags[ep] = (dc, country, classify_region(dc, country))
     return tags
+
+
+def pick_distinct_slash24(items, quota, excluded_eps=None):
+    if quota <= 0:
+        return []
+    excluded = set(excluded_eps or ())
+    picked, nets = [], set()
+    for distinct in (True, False):
+        for n in items:
+            if len(picked) >= quota:
+                return picked
+            ep = n.get('endpoint', '')
+            if ep in excluded:
+                continue
+            net = ep.split(':')[0].rsplit('.', 1)[0]
+            if distinct and net in nets:
+                continue
+            picked.append(n)
+            excluded.add(ep)
+            nets.add(net)
+    return picked
+
 
 def hk_reserve(runtime, manifest):
     """Use only the last completed observation preceding this generation."""
@@ -108,12 +150,18 @@ def export(runtime, trial=False):
     value = json.loads(data)
     if value.get('schema') != 3 or not time.time() - 57600 <= float(value['generatedAt']) <= time.time() + 60:
         raise ValueError('invalid or stale CFData measurements')
-    tags = load_region_tags(runtime / 'scheduled-nsb-results.txt')
+    tags = load_region_tags(runtime / 'scheduled-nsb-results.txt', value['generatedAt'])
     enriched = []
-    for node in value.get('nodes', []):
+    for raw_node in value.get('nodes', []):
+        node = dict(raw_node)
         node.pop('hkWatch', None)
         ep = node.get('endpoint', '')
-        if ep in tags:
+        # Prefer atomic generation-bound dc/country embedded directly on the manifest node!
+        emb_dc = str(node.get('dc') or '').strip().upper()
+        emb_country = str(node.get('country') or '').strip().upper()
+        if emb_dc:
+            dc, country, rgroup = emb_dc, emb_country, classify_region(emb_dc, emb_country)
+        elif ep in tags:
             dc, country, rgroup = tags[ep]
         else:
             dc, country, rgroup = '', '', 'other'
@@ -128,30 +176,53 @@ def export(runtime, trial=False):
                                     expand=trial == "sustain")
         return json.dumps(value, separators=(',', ':')).encode()
 
-    revproxy = [n for n in enriched if not is_cf_official(n.get('endpoint', ''))]
-    official = [n for n in enriched if is_cf_official(n.get('endpoint', ''))]
-    pool = list(revproxy)
-    if len(pool) < 6 and official:
-        official.sort(key=lambda n: (-float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
-        pool.extend(official[:6 - len(pool)])
+    # Regular 3-round proof ALWAYS takes precedence over watch-only backup_only reserve!
+    regular_ips = {n['endpoint'].split(':')[0] for n in enriched if ':' in n.get('endpoint', '')}
+    watched = [n for n in hk_reserve(runtime, value)
+               if n['endpoint'].split(':')[0] not in regular_ips][:2]
+    ordinary_cap = 20 - len(watched)
 
-    pool.sort(key=lambda n: (-float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
-    apac = [n for n in pool if n['regionGroup'] == 'apac'][:10]
-    us = [n for n in pool if n['regionGroup'] == 'us'][:10]
-    picked_eps = {n['endpoint'] for n in apac + us}
-    selected = apac + us
-    if len(selected) < 20:
-        for n in pool:
-            if n['endpoint'] not in picked_eps:
-                selected.append(n)
-                picked_eps.add(n['endpoint'])
-                if len(selected) >= 20:
-                    break
-    watched = hk_reserve(runtime, value)[:2]
-    ips = {n['endpoint'].split(':')[0] for n in watched}
-    ordinary = [n for n in selected if n['endpoint'].split(':')[0] not in ips]
-    # The independent list never reduces the ordinary export below 18.
-    value['nodes'] = ordinary[:20 - len(watched)] + watched
+    rank_key = lambda n: (
+        float(n.get('wsAverageMilliseconds', 1200)) > PRIMARY_MAX_WS_MS,
+        -l3_median_mbps(n),
+        -float(n.get('minimumMbps', 0)),
+        n.get('endpoint', ''),
+    )
+    revproxy = sorted([n for n in enriched if not is_cf_official(n.get('endpoint', ''))], key=rank_key)
+    official = sorted([n for n in enriched if is_cf_official(n.get('endpoint', ''))], key=rank_key)
+    hk_official = [n for n in official if n.get('dc') == 'HKG']
+
+    # Reserved quota: up to 6 distinct-/24 HKG official nodes cannot be crowded out by 20 faster revproxies.
+    hk_picked = pick_distinct_slash24(hk_official, min(HK_OFFICIAL_EXPORT_QUOTA, ordinary_cap))
+    picked_eps = {n['endpoint'] for n in hk_picked}
+
+    # Remaining ordinary quota allocated to non-official reverse proxies (APAC + US balanced, distinct /24 first).
+    rp_cap = max(0, ordinary_cap - len(hk_picked))
+    rp_apac = pick_distinct_slash24([n for n in revproxy if n['regionGroup'] == 'apac'],
+                                    min(10, rp_cap), picked_eps)
+    picked_eps.update(n['endpoint'] for n in rp_apac)
+    rp_us = pick_distinct_slash24([n for n in revproxy if n['regionGroup'] == 'us'],
+                                  min(4, rp_cap - len(rp_apac)), picked_eps)
+    picked_eps.update(n['endpoint'] for n in rp_us)
+    rp_rest = pick_distinct_slash24(revproxy, rp_cap - len(rp_apac) - len(rp_us), picked_eps)
+    picked_eps.update(n['endpoint'] for n in rp_rest)
+
+    ordinary = hk_picked + rp_apac + rp_us + rp_rest
+
+    # Shortfall backfill: only when total ordinary pool is below the minimum 6-node floor,
+    # backfill from remaining HKG official nodes first, then other official nodes.
+    if len(ordinary) < 6 and len(hk_official) > len(hk_picked):
+        extra_hk = pick_distinct_slash24(hk_official, 6 - len(ordinary), picked_eps)
+        ordinary.extend(extra_hk)
+        picked_eps.update(n['endpoint'] for n in extra_hk)
+
+    if len(ordinary) < 6 and official:
+        rem = [n for n in official if n['endpoint'] not in picked_eps]
+        rem.sort(key=lambda n: (-float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
+        ordinary.extend(rem[:6 - len(ordinary)])
+
+    ordinary.sort(key=lambda n: (-l3_median_mbps(n), -float(n.get('minimumMbps', 0)), n.get('endpoint', '')))
+    value['nodes'] = ordinary[:ordinary_cap] + watched
 
     out = json.dumps(value, separators=(',', ':')).encode('utf-8')
     if len(out) > 40000:
@@ -169,24 +240,52 @@ def dispatch(runtime, command, published=None):
     if not match:
         raise ValueError('unknown command')
     generation, digest, nonce = match.groups()
-    with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = json.loads(published(int(generation)) if published else export(runtime))
-        if int(generation) != current['generatedAt']:
-            raise ValueError('generation changed')
-        ep = next(n['endpoint'] for n in current['nodes']
-                  if hashlib.sha256(n['endpoint'].encode()).hexdigest() == digest)
-        ip, port = ep.split(':')
-        addr = ipaddress.IPv4Address(ip)
-        if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
-            raise ValueError('invalid destination')
-        result = subprocess.run(
-            ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
-             '/app/cfdata-challenge', '--challenge-probe'],
-            input=ep.encode(), capture_output=True, timeout=14, check=True)
+    lease_dir = runtime / '.cfdata-leases'
+    busy_mod = None
+    try:
+        import cf_busy as busy_mod
+    except ImportError:
+        pass
+    if busy_mod is not None:
+        busy_mod.request_fault_priority(lease_dir, ttl=18.0)
+    try:
+        with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            current = json.loads(published(int(generation)) if published else export(runtime))
+            if int(generation) != current['generatedAt']:
+                raise ValueError('generation changed')
+            ep = next(n['endpoint'] for n in current['nodes']
+                      if hashlib.sha256(n['endpoint'].encode()).hexdigest() == digest)
+            ip, port = ep.split(':')
+            addr = ipaddress.IPv4Address(ip)
+            if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
+                raise ValueError('invalid destination')
+        # Brief yield window (<=1.2s) if a background retest probe is finishing right now.
+        if busy_mod is not None:
+            deadline = time.time() + 1.2
+            while time.time() < deadline and busy_mod.lease_active(lease_dir, 'retest'):
+                time.sleep(0.2)
+            with busy_mod.acquire_lease(lease_dir, 'fault-check', ttl=16.0):
+                dl_start = time.time()
+                result = subprocess.run(
+                    ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
+                     '/app/cfdata-challenge', '--challenge-probe'],
+                    input=ep.encode(), capture_output=True, timeout=14, check=True)
+                dl_end = time.time()
+                busy_mod.record_transfer_window(lease_dir, 'fault-check', dl_start, dl_end)
+        else:
+            dl_start = time.time()
+            result = subprocess.run(
+                ['docker', 'exec', '-i', '--user', '65532:65532', 'cfdata',
+                 '/app/cfdata-challenge', '--challenge-probe'],
+                input=ep.encode(), capture_output=True, timeout=14, check=True)
+            dl_end = time.time()
         row = json.loads(result.stdout)
         return json.dumps(dict(generation=int(generation), digest=digest, nonce=nonce,
-                               checkedAt=int(time.time()), row=row)).encode()
+                               startedAt=int(dl_start), checkedAt=int(dl_end), row=row)).encode()
+    finally:
+        if busy_mod is not None:
+            busy_mod.clear_fault_priority(lease_dir)
 
 
 if __name__ == '__main__':
@@ -196,7 +295,7 @@ if __name__ == '__main__':
             from cf_retest import published
             reader = published
         sys.stdout.buffer.write(dispatch(Path('/opt/cfdata/runtime'),
-                                        os.environ.get('SSH_ORIGINAL_COMMAND', ''), reader) + b'\n')
+                                         os.environ.get('SSH_ORIGINAL_COMMAND', ''), reader) + b'\n')
     except Exception:
         print('CFData proxy export unavailable', file=sys.stderr)
         sys.exit(1)

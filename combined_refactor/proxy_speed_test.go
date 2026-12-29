@@ -268,3 +268,173 @@ func TestSustainedDownload(t *testing.T) {
 		srv.Close()
 	}
 }
+
+func TestPrioritizeProxySpeedCandidatesPreventsHKGStarvation(t *testing.T) {
+	plain := []iptestResult{{ipAddr: "198.51.100.1", port: 443}, {ipAddr: "198.51.100.2", port: 443}}
+	gotPlain := prioritizeProxySpeedCandidates(plain)
+	if len(gotPlain) != 2 || gotPlain[0].ipAddr != "198.51.100.1" {
+		t.Fatalf("unexpected reorder without colo: %#v", gotPlain)
+	}
+
+	var input []iptestResult
+	for i := 1; i <= 25; i++ {
+		input = append(input, iptestResult{
+			ipAddr: fmt.Sprintf("198.51.%d.10", i), port: 443, dataCenter: "NRT",
+			tcpDuration: 55 * time.Millisecond, wsDuration: 690 * time.Millisecond,
+		})
+	}
+	for i := 1; i <= 4; i++ {
+		input = append(input, iptestResult{
+			ipAddr: fmt.Sprintf("203.0.%d.20", 110+i), port: 8443, dataCenter: "HKG",
+			tcpDuration: 110 * time.Millisecond, wsDuration: 880 * time.Millisecond,
+		})
+	}
+	for i := 1; i <= 5; i++ {
+		input = append(input, iptestResult{
+			ipAddr: fmt.Sprintf("104.16.%d.30", i), port: 443, dataCenter: "HKG",
+			tcpDuration: 135 * time.Millisecond, wsDuration: 985 * time.Millisecond,
+		})
+	}
+	ordered := prioritizeProxySpeedCandidates(input)
+	if len(ordered) != len(input) {
+		t.Fatalf("candidate count changed: got %d want %d", len(ordered), len(input))
+	}
+	hkgFront := 0
+	for _, r := range ordered[:9] {
+		if r.dataCenter == "HKG" {
+			hkgFront++
+		}
+	}
+	if hkgFront != 9 {
+		t.Fatalf("expected 9 HKG candidates in front-queue, got %d", hkgFront)
+	}
+}
+
+func TestDetectMeasurementSourceIPv4FallbackAndValidation(t *testing.T) {
+	t.Setenv("CFDATA_SOURCE_IP", "bad-ip")
+	if _, err := detectMeasurementSourceIPv4(); err == nil {
+		t.Fatal("expected invalid CFDATA_SOURCE_IP to fail")
+	}
+	t.Setenv("CFDATA_SOURCE_IP", "192.0.2.19")
+	if got, err := detectMeasurementSourceIPv4(); err != nil || got != "192.0.2.19" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	t.Setenv("CFDATA_SOURCE_IP", "")
+	if got, err := detectMeasurementSourceIPv4(); err != nil || (got != "" && strings.Count(got, ".") != 3) {
+		t.Fatalf("unexpected auto-detected IPv4: got=%q err=%v", got, err)
+	}
+}
+
+func TestL1TruncationPreservesRegionalDiversityAndAtomicManifestTags(t *testing.T) {
+	// 1) 2,100 NRT entries at 45ms + 20 HKG entries at 135ms with resultLimit=2000:
+	// HKG entries must survive L1 truncation rather than being sliced off before WS/L3!
+	var scan []iptestResult
+	for i := 0; i < 2100; i++ {
+		scan = append(scan, iptestResult{
+			ipAddr: fmt.Sprintf("198.18.%d.%d", (i/250)+1, (i%250)+1),
+			port:   443, dataCenter: "NRT", locCode: "JP",
+			tcpDuration: 45 * time.Millisecond, lossRate: 0,
+		})
+	}
+	for i := 1; i <= 20; i++ {
+		scan = append(scan, iptestResult{
+			ipAddr: fmt.Sprintf("104.16.%d.10", i),
+			port:   443, dataCenter: "HKG", locCode: "HK",
+			tcpDuration: 135 * time.Millisecond, lossRate: 0,
+		})
+	}
+	truncated := capNSBScanResultsPreservingRegions(scan, 2000)
+	if len(truncated) != 2000 {
+		t.Fatalf("got len=%d want 2000", len(truncated))
+	}
+	hkgKept := 0
+	for _, r := range truncated {
+		if r.dataCenter == "HKG" {
+			hkgKept++
+		}
+	}
+	if hkgKept < 16 {
+		t.Fatalf("expected HKG candidates preserved across L1 2000 truncation, got %d", hkgKept)
+	}
+
+	// 2) Atomic manifest publication embeds dc & country per node in the same generation
+	t.Setenv("CFDATA_SOURCE_IP", "192.0.2.19")
+	cfg := &cliConfig{speedURL: googleProxySpeedURL, nsbSpeedMin: 4, wsProbe: wsProbeConfig{Enabled: true, Attempts: 3, MaxLatencyMS: 1200}}
+	path := filepath.Join(t.TempDir(), "cfdata-proxy-quality.json")
+	started := time.Now().Add(-time.Second)
+	var rows []cliResultRow
+	for i := 1; i <= 3; i++ {
+		ip := fmt.Sprintf("104.16.%d.5", i)
+		ep := ip + ":443"
+		proof := proxySpeedProof{
+			Endpoint: ep, CheckedAt: time.Now().Unix(), MinimumMbps: 95,
+			Rows: make([]proxySpeedRound, proxySpeedRounds),
+		}
+		proxySpeedProofs.Store(ep, proof)
+		t.Cleanup(func() { proxySpeedProofs.Delete(ep) })
+		rows = append(rows, cliResultRow{
+			"ip": ip, "port": "443", "dc": "HKG", "loc": "HK",
+			"wsLatency": "960ms", "wsSuccessRate": "3/3",
+		})
+	}
+	if err := writeProxySpeedManifest(cfg, rows, started, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		GeneratedAt int64             `json:"generatedAt"`
+		Nodes       []proxySpeedProof `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Nodes) != 3 || doc.Nodes[0].DC != "HKG" || doc.Nodes[0].Country != "HK" {
+		t.Fatalf("expected atomic generation-bound dc/country on manifest nodes, got %+v", doc.Nodes)
+	}
+}
+
+func TestSustainedDownloadRepeatedZeroTTFBRegressionAndLeaseArbitration(t *testing.T) {
+	// 1) Rapid loopback sustained downloads must NEVER hit row.ttfb == 0 across 30 consecutive iterations
+	const size = 100_000_000
+	chunk := make([]byte, 2_000_000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/300000000", size-1))
+		w.WriteHeader(206)
+		for n := int64(0); n < size; n += int64(len(chunk)) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	for iter := 0; iter < 30; iter++ {
+		row, err := downloadProxyRange(context.Background(), srv.Client(), srv.URL, size)
+		if err != nil || row.Bytes != size || !(0 < row.ttfb && row.ttfb < row.midpoint && row.midpoint < row.Seconds) || row.Mbps <= 0 {
+			t.Fatalf("iter=%d row=%+v err=%v", iter, row, err)
+		}
+	}
+
+	// 2) Cross-process lease & transfer window overlap detection between Go and Python schema
+	leaseDir := t.TempDir()
+	t.Setenv("CFDATA_LEASE_DIR", leaseDir)
+	release := acquireProxyLease("nsb-scan", 30*time.Second)
+	if !proxyIsBusyFor("hk-watch") || !proxyIsBusyFor("retest") {
+		release()
+		t.Fatal("expected hk-watch and retest to see busy while nsb-scan holds lease")
+	}
+	release()
+	if proxyIsBusyFor("hk-watch") {
+		t.Fatal("expected lease release to clear busy status")
+	}
+	base := time.Now()
+	recordProxyTransferWindow("fault-check", base.Add(2*time.Second), base.Add(5*time.Second))
+	if !proxyWindowOverlapped("hk-watch", base, base.Add(6*time.Second)) {
+		t.Fatal("expected overlap with fault-check window")
+	}
+	if proxyWindowOverlapped("hk-watch", base.Add(7*time.Second), base.Add(10*time.Second)) {
+		t.Fatal("unexpected overlap outside fault-check window")
+	}
+}

@@ -1,4 +1,5 @@
 global
+    log /dev/log local0 info
     stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
     stats timeout 30s
     user haproxy
@@ -34,6 +35,8 @@ resolvers lan_dns
 frontend cloudflare_tls
     bind 127.0.0.1:443
     mode tcp
+    log global
+    log-format "cf_sess bytes_out=%B bytes_in=%U dur_ms=%Tt conn_ms=%Tc wait_ms=%Tw srv=%b/%s term=%ts act=%ac/%fc/%bc/%sc retries=%rc"
     default_backend cloudflare_nodes
 
 backend cloudflare_nodes

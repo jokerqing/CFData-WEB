@@ -1331,8 +1331,21 @@ func runNSBCLI(cfg *cliConfig) error {
 		}
 		return nil
 	}
-	if err := publishProxySpeedManifest(cfg, rows, proxyStarted); err != nil {
+	if shouldPub, err := shouldPublishProxySpeedManifest(cfg); err != nil {
 		return err
+	} else if shouldPub {
+		proofs, _ := collectProxySpeedProofs(cfg, rows, proxyStarted)
+		if len(proofs) < 3 {
+			return publishProxySpeedManifest(cfg, rows, proxyStarted)
+		}
+		content, err := writeCLIExportFile(cfg, rows, "nsb")
+		if err != nil {
+			return err
+		}
+		if err := publishProxySpeedManifest(cfg, rows, proxyStarted); err != nil {
+			return err
+		}
+		return uploadCLIExportContent(cfg, content)
 	}
 	return writeCLIExportAndMaybeUpload(cfg, rows, "nsb")
 }
@@ -1693,13 +1706,13 @@ func asInt(v interface{}) int {
 	return 0
 }
 
-func writeCLIExportAndMaybeUpload(cfg *cliConfig, rows []cliResultRow, mode string) error {
+func writeCLIExportFile(cfg *cliConfig, rows []cliResultRow, mode string) (string, error) {
 	if len(rows) == 0 {
-		return nil
+		return "", nil
 	}
 	content, err := formatCLIResults(rows, cfg.export)
 	if err != nil {
-		return err
+		return "", err
 	}
 	filename := cfg.outFile
 	if strings.TrimSpace(filename) == "" {
@@ -1709,20 +1722,39 @@ func writeCLIExportAndMaybeUpload(cfg *cliConfig, rows []cliResultRow, mode stri
 		filename = strings.TrimSuffix(filename, filepath.Ext(filename)) + ext
 	}
 	filename = safeFilename(filename)
-	file, err := os.Create(filename)
+	tmp, err := os.CreateTemp(filepath.Dir(filename), ".cli-export-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer file.Close()
-	if err := writeUTF8BOM(file); err != nil {
-		os.Remove(filename)
-		return err
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := writeUTF8BOM(tmp); err != nil {
+		_ = tmp.Close()
+		return "", err
 	}
-
-	if _, err := io.WriteString(file, content); err != nil {
-		return err
+	if _, err := io.WriteString(tmp, content); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(tmpName, 0644)
+	if err := os.Rename(tmpName, filename); err != nil {
+		return "", err
 	}
 	fmt.Printf("[%s-output] %s (%d rows, %s)\n", mode, filename, len(rows), cfg.export.Format)
+	return content, nil
+}
+
+func uploadCLIExportContent(cfg *cliConfig, content string) error {
+	if content == "" {
+		return nil
+	}
 	if cfg.export.GitHub {
 		if err := uploadCLIExportToGitHub(cfg, content); err != nil {
 			return err
@@ -1734,6 +1766,17 @@ func writeCLIExportAndMaybeUpload(cfg *cliConfig, rows []cliResultRow, mode stri
 		}
 	}
 	return nil
+}
+
+func writeCLIExportAndMaybeUpload(cfg *cliConfig, rows []cliResultRow, mode string) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	content, err := writeCLIExportFile(cfg, rows, mode)
+	if err != nil {
+		return err
+	}
+	return uploadCLIExportContent(cfg, content)
 }
 
 func formatCLIResults(rows []cliResultRow, cfg cliExportConfig) (string, error) {

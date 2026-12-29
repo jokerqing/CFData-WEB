@@ -11,13 +11,34 @@ TEMPLATE = Path('/etc/haproxy/haproxy.cfg.template')
 MARKER_ALL = '    # MANAGED_CLOUDFLARE_SERVERS'
 MARKER_APAC = '    # MANAGED_CLOUDFLARE_APAC_SERVERS'
 MAX_AGE = 57600
+BINDING_MAX_AGE = 14400
 MIN_NODES = 3
 MAX_PER_SLASH24 = 2
 MIN_MBPS = 4 * 8 * 1024 * 1024 / 1e6
 MAX_WS_LATENCY_MS = 1200
-PRIMARY_MAX_WS_MS = 800
+PRIMARY_MAX_WS_MS = 1050
+MAX_OFFICIAL_PRIMARIES = 2
+UNTESTED_PRIOR = 0.96
+WS_SCORE_EXP = 0.10
 BYTES_PER_ROUND = 50_000_000
 URL = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'
+
+CF_OFFICIAL_V4 = [
+    ipaddress.ip_network(c) for c in (
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+        '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+        '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    )
+]
+
+
+def is_cf_official(ep):
+    try:
+        ip = ipaddress.ip_address(ep.split(':')[0])
+        return any(ip in net for net in CF_OFFICIAL_V4)
+    except Exception:
+        return False
 
 
 def expected_source_ip():
@@ -25,11 +46,14 @@ def expected_source_ip():
 
 
 def raw_score(n):
-    return float(n['minimumMbps']) / (max(100.0, float(n.get('wsAverageMilliseconds', 500.0))) ** 0.35)
+    speed = float(n.get('effectiveMbps', n['minimumMbps']))
+    return speed / (max(100.0, float(n.get('wsAverageMilliseconds', 500.0))) ** WS_SCORE_EXP)
 
 
 def node_score(n):
-    return raw_score(n) * n.get('stability', {}).get('factor', 1.0)
+    st = n.get('stability', {})
+    factor = st.get('priorFactor', st.get('factor', 1.0))
+    return raw_score(n) * factor
 
 
 def endpoint(value):
@@ -59,7 +83,18 @@ def cap_slash24(items, limit, min_fill=0):
     return picked
 
 
-def validate_source(payload, now=None, history_dir=None, audit=None):
+def calibrated_effective_mbps(l3_med: float, l3_min: float, r2_full: float | None, r2_body: float | None) -> float:
+    """Penalize delayed decay immediately while capping 20 MB short-transfer micro-bursts."""
+    r2_ref = r2_body if r2_body is not None else r2_full
+    if r2_ref is None:
+        return round(0.55 * l3_med + 0.45 * l3_min, 2)
+    if r2_ref < l3_min:
+        return round(0.55 * r2_ref + 0.25 * l3_med + 0.20 * l3_min, 2)
+    r2_capped = min(float(r2_ref), l3_med * 1.08)
+    return round(0.50 * l3_med + 0.30 * l3_min + 0.20 * r2_capped, 2)
+
+
+def validate_source(payload, now=None, history_dir=None, audit=None, min_generation=None):
     now = time.time() if now is None else now
     if payload.get('schema') != 3 or payload.get('producer') != 'CFData-WEB' or payload.get('sourceIP') != expected_source_ip():
         raise ValueError('unrecognized CFData measurement source')
@@ -74,6 +109,8 @@ def validate_source(payload, now=None, history_dir=None, audit=None):
     generated = float(payload['generatedAt'])
     if not now - MAX_AGE <= generated <= now + 60:
         raise ValueError('source stale or future-dated')
+    if min_generation is not None and int(generated) < int(min_generation):
+        raise ValueError('source generation rollback')
     nodes = payload.get('nodes')
     if not isinstance(nodes, list) or not MIN_NODES <= len(nodes) <= 32:
         raise ValueError('at least three qualified measurements required')
@@ -85,7 +122,7 @@ def validate_source(payload, now=None, history_dir=None, audit=None):
         if e.split(':')[0] in seen_ips:
             raise ValueError('duplicate node IP')
         if node.get('hkWatch') and (node.get('dc') != 'HKG' or not e.endswith(':443')
-                                   or not float(node['minimumMbps']) > 50):
+                                    or not float(node['minimumMbps']) > 50):
             raise ValueError('invalid HK watch evidence')
         seen.add(e)
         seen_ips.add(e.split(':')[0])
@@ -111,8 +148,9 @@ def validate_source(payload, now=None, history_dir=None, audit=None):
 
     nodes = [dict(n) for n in nodes]
     for node in nodes:
-        node.pop('stability', None)
-        node.pop('primaryEligible', None)
+        for field in ('stability', 'primaryEligible', 'retestMbps', 'retestFullMbps',
+                      'retestBodyMbps', 'retestTtfbSec', 'retestHasBody', 'effectiveMbps'):
+            node.pop(field, None)
     if audit is not None or 'candidateReview' in payload:
         if history_dir is None:
             raise cf_candidates.KeepCurrent('history_unavailable')
@@ -124,11 +162,30 @@ def validate_source(payload, now=None, history_dir=None, audit=None):
             audit.update(results)
         if len(nodes) < MIN_NODES or not any(n['primaryEligible'] for n in nodes):
             raise cf_candidates.KeepCurrent('insufficient_candidates')
+        for node in nodes:
+            if 'retestFullMbps' in node or 'retestMbps' in node:
+                l3_speeds = sorted(float(r['mbps']) for r in node['rows'])
+                l3_med = l3_speeds[len(l3_speeds) // 2]
+                l3_min = float(node['minimumMbps'])
+                node['effectiveMbps'] = calibrated_effective_mbps(
+                    l3_med, l3_min, node.get('retestFullMbps'), node.get('retestBodyMbps')
+                )
     if history_dir is not None:
         try:
             scores = cf_stability.scores(history_dir, generated, [n['endpoint'] for n in nodes])
+            # Only actual speed probes (probes >= 5), NEVER unprobed backup samples (probes == 0), count as speed-proven!
+            has_proven_speed = any(
+                scores.get(n['endpoint'], {}).get('probes', 0) >= 5
+                and scores.get(n['endpoint'], {}).get('factor', 0) >= UNTESTED_PRIOR
+                for n in nodes
+            )
             for node in nodes:
-                node['stability'] = scores.get(node['endpoint'], {'factor': 1.0})
+                st = dict(scores.get(node['endpoint'], {'factor': 1.0}))
+                probes_n = int(st.get('probes', 0))
+                if has_proven_speed and probes_n < 5:
+                    conf_weight = UNTESTED_PRIOR + (1.0 - UNTESTED_PRIOR) * (probes_n / 5.0)
+                    st['priorFactor'] = round(float(st.get('factor', 1.0)) * conf_weight, 4)
+                node['stability'] = st
         except (OSError, cf_stability.sqlite3.Error, ValueError):
             print('History unavailable; using current measurements only', file=sys.stderr)
 
@@ -188,47 +245,88 @@ def render_section(template, marker, entries):
     return template.replace(marker, marker + '\n' + '\n'.join(entries), 1)
 
 
-def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65, max_ws_ms=PRIMARY_MAX_WS_MS):
+def select_primary_tier(nodes, min_count=1, max_count=4, ratio=0.65,
+                        max_ws_ms=PRIMARY_MAX_WS_MS, max_official=MAX_OFFICIAL_PRIMARIES,
+                        meta=None):
     if not nodes:
+        if meta is not None:
+            meta.update(wsDegraded=False, wsDegradedReason=None,
+                        wsPolicy={'normalMaxMs': max_ws_ms, 'fallbackMaxMs': MAX_WS_LATENCY_MS})
         return [], []
-    eligible = [n for n in nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= max_ws_ms]
-    pool = eligible if eligible else list(nodes)
+    bounded = [n for n in nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= MAX_WS_LATENCY_MS]
+    base_nodes = bounded if bounded else list(nodes)
+    eligible = [n for n in base_nodes if float(n.get('wsAverageMilliseconds', 500.0)) <= max_ws_ms]
+    degraded = not bool(eligible)
+    pool = eligible if eligible else base_nodes
     top_score = max(node_score(n) for n in pool)
     raw_top = max(raw_score(n) for n in pool)
 
     def meets(n, fraction):
         return node_score(n) >= top_score * fraction and raw_score(n) >= raw_top * fraction
 
-    # Diversify eligible primaries. Keep one fast alternate if the normal tier collapses to one /24.
     def net(n):
-        return n['endpoint'].rsplit('.', 1)[0]
+        return n['endpoint'].split(':')[0].rsplit('.', 1)[0]
+
+    has_viable_rp = any(
+        not is_cf_official(n['endpoint'])
+        and float(n.get('effectiveMbps', n['minimumMbps'])) >= 60
+        and meets(n, 0.55)
+        for n in pool
+    )
     primary = []
     used = set()
+    off_used = 0
     for n in pool:
-        if len(primary) >= max_count: break
-        if net(n) in used: continue
-        if len(primary) >= min_count and not meets(n, ratio): continue
+        if len(primary) >= max_count:
+            break
+        if net(n) in used:
+            continue
+        is_off = is_cf_official(n['endpoint'])
+        if is_off and max_official is not None and off_used >= max_official and (has_viable_rp or len(primary) >= 2):
+            continue
+        if len(primary) >= min_count and not meets(n, ratio):
+            if not (not is_off and off_used == len(primary) >= 1
+                    and float(n.get('effectiveMbps', n['minimumMbps'])) >= 60
+                    and meets(n, 0.55)):
+                continue
         primary.append(n)
         used.add(net(n))
-    if len(primary) == 1 and max_count >= 2 and len(nodes) >= 3:
-        alt = next((n for n in nodes if net(n) not in used
+        if is_off:
+            off_used += 1
+    if len(primary) == 1 and max_count >= 2 and len(base_nodes) >= 3:
+        alt = next((n for n in base_nodes if net(n) not in used
                     and float(n['minimumMbps']) >= 60
                     and float(n['wsAverageMilliseconds']) <= max_ws_ms
-                    and meets(n, 0.50)), None)
+                    and meets(n, 0.50)
+                    and not (is_cf_official(n['endpoint']) and max_official is not None and off_used >= max_official)), None)
         if alt is None:
-            alt = next((n for n in pool if n not in primary and meets(n, ratio)), None)
-        if alt is not None: primary.append(alt)
+            alt = next((n for n in pool if n not in primary and meets(n, ratio)
+                        and not (is_cf_official(n['endpoint']) and max_official is not None and off_used >= max_official)), None)
+        if alt is not None:
+            primary.append(alt)
+    if meta is not None:
+        ws_vals = [float(n.get('wsAverageMilliseconds', 0)) for n in primary]
+        meta.update(
+            wsDegraded=degraded,
+            wsDegradedReason='all_eligible_exceed_1050ms' if degraded else None,
+            wsPolicy={
+                'normalMaxMs': max_ws_ms,
+                'fallbackMaxMs': MAX_WS_LATENCY_MS,
+                'selectedMinMs': round(min(ws_vals), 1) if ws_vals else None,
+                'selectedMaxMs': round(max(ws_vals), 1) if ws_vals else None,
+            },
+        )
     primary_eps = {n['endpoint'] for n in primary}
     backups = [n for n in nodes if n['endpoint'] not in primary_eps]
     return primary, backups
 
 
-def build(template, all_nodes, apac_nodes):
+def build(template, all_nodes, apac_nodes, meta=None):
     template = re.sub(r'(?m)^\s*server cf(?:apac(?:bk)?|us(?:bk)?|direct(?:bk)?|bk)?\d+\s+.*\n?', '', template)
     regular = [n for n in all_nodes if not n.get('hkWatch') and n.get('primaryEligible', True)]
     if not regular:
         raise ValueError('no regular primary candidates')
-    cf_primary, _ = select_primary_tier(regular, 1, 4, 0.65, PRIMARY_MAX_WS_MS)
+    cf_primary, _ = select_primary_tier(regular, 1, 3, 0.70, PRIMARY_MAX_WS_MS, meta=meta)
     cf_backup = [n for n in all_nodes if n not in cf_primary]
     all_entries = format_servers('cf', cf_primary) + format_servers('cfbk', cf_backup, backup=True)
     template = render_section(template, MARKER_ALL, all_entries)
@@ -283,7 +381,16 @@ def fetch_source():
     return value
 
 
+def read_prior_status(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
 def record_decisions(source, audit, outcome):
+    if not source or 'generatedAt' not in source:
+        return
     gen = int(source['generatedAt'])
     decisions = dict(generation=gen, checkedAt=int(time.time()), outcome=outcome, candidates=audit)
     counts = {key: sum(row['decision'] == key for row in audit.values())
@@ -292,7 +399,7 @@ def record_decisions(source, audit, outcome):
     try:
         atomic(DIR / f'candidates-{gen}.json', json.dumps(decisions) + '\n')
         for path in DIR.glob('candidates-*.json'):
-            if path.stat().st_mtime < time.time()-7*86400:
+            if path.stat().st_mtime < time.time() - 7 * 86400:
                 path.unlink()
     except OSError:
         print('Cannot persist candidate decisions', file=sys.stderr)
@@ -307,17 +414,24 @@ def main():
             return 0
         audit = {}
         source = {}
+        ws_meta = {}
+        now_ts = time.time()
+        checked_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        prior = read_prior_status(DIR / 'status.json')
+        min_gen = prior.get('sourceGeneratedAt') if prior.get('ok') is True and prior.get('sourceGeneratedAt') else None
         try:
             source = fetch_source()
-            all_nodes, apac_nodes = validate_source(source, history_dir=DIR, audit=audit)
-            rendered = build(TEMPLATE.read_text(), all_nodes, apac_nodes)
+            all_nodes, apac_nodes = validate_source(source, now=now_ts, history_dir=DIR,
+                                                    audit=audit, min_generation=min_gen)
+            rendered = build(TEMPLATE.read_text(), all_nodes, apac_nodes, meta=ws_meta)
             changed = apply(rendered)
             atomic(DIR / 'source.json', json.dumps(source, indent=2) + '\n')
             status = {
                 'schema': 3,
                 'ok': True,
-                'degraded': False,
+                'degraded': bool(ws_meta.get('wsDegraded')),
                 'sourceOK': True,
+                'lastRefreshOK': True,
                 'producer': 'CFData-WEB',
                 'measurementSourceIP': source['sourceIP'],
                 'speedURL': URL,
@@ -325,40 +439,82 @@ def main():
                 'healthyCount': len(all_nodes),
                 'historyOK': all('stability' in n for n in all_nodes),
                 'hkReserved': sum(bool(n.get('hkWatch')) for n in all_nodes),
-                'historyRated': sum(n.get('stability', {}).get('samples', 0) > 0 for n in all_nodes),
+                'historyRated': sum(n.get('stability', {}).get('probes', 0) > 0 for n in all_nodes),
+                'historyObserved': sum(n.get('stability', {}).get('samples', 0) > 0 for n in all_nodes),
                 'apacCount': len(apac_nodes),
                 'changed': changed,
+                'wsDegraded': bool(ws_meta.get('wsDegraded')),
+                'wsDegradedReason': ws_meta.get('wsDegradedReason'),
+                'wsPolicy': ws_meta.get('wsPolicy'),
                 'probes': [],
                 'selected': all_nodes,
                 'candidateDecisions': audit,
+                'checkedAt': checked_iso,
             }
+            atomic(DIR / 'refresh-status.json', json.dumps({
+                'ok': True, 'sourceGeneratedAt': source['generatedAt'], 'checkedAt': checked_iso,
+            }, indent=2) + '\n')
         except cf_candidates.InvalidReview as e:
-            # Preserve the working status file, including its Challenge binding.
             record_decisions(source, audit, str(e))
+            atomic(DIR / 'refresh-status.json', json.dumps({
+                'ok': False, 'error': str(e), 'checkedAt': checked_iso,
+            }, indent=2) + '\n')
             return 1
         except cf_candidates.KeepCurrent as e:
             record_decisions(source, audit, str(e))
             print(json.dumps(dict(previousConfigPreserved=True, reason=str(e))), flush=True)
             return 0
         except Exception as e:
+            err_msg = str(e)
+            atomic(DIR / 'refresh-status.json', json.dumps({
+                'ok': False,
+                'error': err_msg,
+                'checkedAt': checked_iso,
+                'preservedGeneration': min_gen,
+            }, indent=2) + '\n')
+            # Preserve the last valid manifest and bounded Challenge binding until BINDING_MAX_AGE expires!
+            if (prior.get('ok') is True and prior.get('sourceOK') is True
+                    and min_gen is not None and 0 <= now_ts - float(min_gen) <= BINDING_MAX_AGE):
+                preserved = dict(prior)
+                preserved.update(
+                    degraded=True,
+                    previousConfigPreserved=True,
+                    lastRefreshOK=False,
+                    lastRefreshError=err_msg,
+                    lastRefreshAt=checked_iso,
+                )
+                atomic(DIR / 'status.json', json.dumps(preserved, indent=2) + '\n')
+                print(json.dumps({
+                    'ok': False,
+                    'refreshOK': False,
+                    'error': err_msg,
+                    'preservedSourceGeneratedAt': min_gen,
+                    'checkedAt': checked_iso,
+                }), flush=True)
+                return 1
             status = {
                 'schema': 3,
                 'ok': False,
                 'degraded': True,
                 'sourceOK': False,
-                'error': str(e),
+                'lastRefreshOK': False,
+                'error': err_msg,
                 'previousConfigPreserved': True,
                 'probes': [],
+                'checkedAt': checked_iso,
             }
-        status['checkedAt'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
+            print(json.dumps({'ok': False, 'error': err_msg, 'checkedAt': checked_iso}), flush=True)
+            return 1
+
         atomic(DIR / 'status.json', json.dumps(status, indent=2) + '\n')
-        if status['ok']:
-            record_decisions(source, audit, 'accepted')
+        record_decisions(source, audit, 'accepted')
         summary = {k: status[k] for k in (
-            'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated', 'hkReserved', 'sourceGeneratedAt', 'checkedAt'
+            'ok', 'changed', 'healthyCount', 'apacCount', 'historyOK', 'historyRated',
+            'hkReserved', 'wsDegraded', 'wsDegradedReason', 'sourceGeneratedAt', 'checkedAt'
         ) if k in status}
         print(json.dumps(summary), flush=True)
-        return 0 if status['ok'] else 1
+        return 0
 
 
 if __name__ == '__main__':

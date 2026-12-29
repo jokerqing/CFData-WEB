@@ -413,11 +413,15 @@ func runScheduledNSB(cfg scheduleConfig) error {
 		return errors.New("定时任务 GitHub 仓库格式应为 owner/repo")
 	}
 	outFile := "scheduled-nsb-results." + cfg.Format
+	scheduledWorkers := cfg.SpeedTest
+	if _, proxyEnabled, _ := loadProxySpeedConfig(); proxyEnabled && scheduledWorkers > 1 {
+		scheduledWorkers = 1
+	}
 	cliCfg := &cliConfig{
 		enabled: true, configResolved: true, mode: "nsb", scanMode: cfg.ScanMode,
 		threads: cfg.Threads, delay: cfg.Delay, resultLimit: cfg.ResultLimit,
 		sourceURL: strings.Join(cfg.SourceURLs, "\n"), outFile: outFile,
-		nsbFallbackPort: cfg.FallbackPort, speedTest: cfg.SpeedTest, speedURL: cfg.SpeedURL,
+		nsbFallbackPort: cfg.FallbackPort, speedTest: scheduledWorkers, speedURL: cfg.SpeedURL,
 		lossMax: cfg.LossMax, enableTLS: cfg.EnableTLS, compactNSB: cfg.Compact,
 		nsbIPType: "all", nsbQualified: true, nsbDC: cfg.TargetDC,
 		nsbSpeedMin: cfg.SpeedMin, nsbSpeedLimit: cfg.SpeedLimit,

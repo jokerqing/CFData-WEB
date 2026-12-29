@@ -28,15 +28,35 @@ BACKEND = 'cloudflare_nodes'
 
 PROBE_BYTES = 6_000_000
 PEAK_BYTES = 4_000_000
+OFFICIAL_PROBE_BYTES = 8_000_000
 MIN_BYTES = 3_000_000
 USABLE_MIN_BYTES = 1_500_000
 MAX_TTFB_SEC = 3.5
 TRIP_MIN_SPEED = 2_500_000.0      # 20 Mbps pure transfer
 RECOVER_MIN_SPEED = 4_000_000.0   # 32 Mbps pure transfer
+HIGH_BACKUP_BPS = 6_250_000.0     # 50 Mbps active backup preemption guard
 RECOVER_STREAK = 2
 BACKUP_HOLD_SECONDS = 360
 BACKUP_WIN_STREAK = 2
-EMERGENCY_BPS = 1_250_000.0  # 10 Mbps, in bytes/s
+EMERGENCY_BPS = 1_250_000.0       # 10 Mbps, in bytes/s
+OFFICIAL_VERIFY_FLOOR_BPS = 1_000_000.0  # 8 Mbps alive slow-start grey zone
+
+CF_OFFICIAL_V4 = [
+    ipaddress.ip_network(c) for c in (
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+        '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+        '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    )
+]
+
+
+def is_cf_official(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host.split(':')[0])
+        return any(ip in net for net in CF_OFFICIAL_V4)
+    except Exception:
+        return False
 
 
 def atomic(path: Path, text: str, mode: int = 0o600) -> None:
@@ -126,7 +146,9 @@ def get_haproxy_statuses(failures=None) -> dict[str, str]:
 
 
 def probe_node(ip: str, port: int) -> dict:
-    size = PEAK_BYTES if cf_stability.peak(time.time()) else PROBE_BYTES
+    official = is_cf_official(ip)
+    size = OFFICIAL_PROBE_BYTES if official else (PEAK_BYTES if cf_stability.peak(time.time()) else PROBE_BYTES)
+    max_time = '10' if official else '8'
     authority = 'speed.cloudflare.com' if port == 443 else f'speed.cloudflare.com:{port}'
     url = f'https://{authority}/__down?bytes={size}'
     cmd = [
@@ -135,7 +157,7 @@ def probe_node(ip: str, port: int) -> dict:
         '-o', '/dev/null', '-sS',
         '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total} %header{cf-mitigated}',
         '--connect-timeout', '3',
-        '--max-time', '8',
+        '--max-time', max_time,
         url,
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
@@ -155,10 +177,16 @@ def probe_node(ip: str, port: int) -> dict:
         pure_bps = float(size_bytes) / transfer_sec
     else:
         pure_bps = app_bps
+    is_challenge = (p.returncode == 0 and code == 403 and parts[5:] == ['challenge'])
+    is_plain_403 = (p.returncode == 0 and code == 403 and not is_challenge)
+    is_partial = (code == 200 and (p.returncode != 0 or size_bytes < size))
     return {
         'rc': p.returncode,
         'httpCode': code,
-        'challenge': p.returncode == 0 and code == 403 and parts[5:] == ['challenge'],
+        'challenge': is_challenge,
+        'http403': is_plain_403,
+        'partial': is_partial,
+        'expectedBytes': size,
         'pureSpeedBps': round(pure_bps, 1),
         'pureMbps': round(pure_bps * 8.0 / 1e6, 2),
         'apparentMbps': round(app_bps * 8.0 / 1e6, 2),
@@ -176,17 +204,52 @@ def measured(node, status):
     return probe
 
 
+def direct_complete(probe: dict | None, min_bytes: int = MIN_BYTES) -> bool:
+    if not probe or probe.get('rc', 0) != 0 or probe.get('httpCode') != 200:
+        return False
+    if probe.get('partial') is True:
+        return False
+    expected = int(probe.get('expectedBytes') or min_bytes)
+    size = int(probe.get('sizeBytes') or 0)
+    if size < max(min_bytes, expected):
+        return False
+    ttfb = float(probe.get('ttfbSec') or 0.0)
+    if not (0.0 < ttfb <= MAX_TTFB_SEC):
+        return False
+    if 'totalSec' in probe and not (float(probe['totalSec']) > ttfb):
+        return False
+    return True
+
+
+def is_check_unavailable(probe: dict | None) -> bool:
+    check = cf_challenge.fallback(probe)
+    return bool(check and check.get('outcome') == 'unavailable')
+
+
+def challenge_passes_speed(check: dict, min_speed: float) -> bool:
+    if check.get('outcome') not in ('fast', 'usable'):
+        return False
+    if float(check.get('mbps') or 0.0) * 125000 < min_speed:
+        return False
+    # Never allow a slow full transfer or excessive TTFB to pass recovery on body speed alone.
+    if min_speed >= RECOVER_MIN_SPEED and 'fullMbps' in check:
+        if float(check['fullMbps']) < 20.0 or float(check.get('ttfbSec') or 0.0) > 2.5:
+            return False
+    return True
+
+
 def is_pass(probe: dict, min_speed: float) -> bool:
     check = cf_challenge.fallback(probe)
     if check:
-        return check['outcome'] in ('fast', 'usable') and check['mbps'] * 125000 >= min_speed
-    return (
-        probe is not None
-        and probe['httpCode'] == 200
-        and probe['sizeBytes'] >= MIN_BYTES
-        and 0.0 < probe['ttfbSec'] <= MAX_TTFB_SEC
-        and probe['pureSpeedBps'] >= min_speed
-    )
+        return challenge_passes_speed(check, min_speed)
+    if not direct_complete(probe, MIN_BYTES):
+        return False
+    if float(probe.get('pureSpeedBps') or 0.0) >= min_speed:
+        return True
+    pv = probe.get('proxyVerify')
+    if pv:
+        return challenge_passes_speed(pv, min_speed)
+    return False
 
 
 def is_usable(probe: dict) -> bool:
@@ -194,12 +257,12 @@ def is_usable(probe: dict) -> bool:
     if check:
         # Complete slow transfers still participate in last-resort selection and dwell.
         return check['outcome'] in ('fast', 'usable', 'slow')
-    return (
-        probe is not None
-        and probe['httpCode'] == 200
-        and probe['sizeBytes'] >= USABLE_MIN_BYTES
-        and 0.0 < probe['ttfbSec'] <= MAX_TTFB_SEC
-    )
+    if not direct_complete(probe, USABLE_MIN_BYTES):
+        return False
+    pv = probe.get('proxyVerify')
+    if pv and pv.get('outcome') == 'failed':
+        return False
+    return True
 
 
 def probe_speed(entry: dict) -> float:
@@ -208,7 +271,18 @@ def probe_speed(entry: dict) -> float:
         return 0.0
     check = cf_challenge.fallback(p)
     if check:
-        return check.get('mbps', 0) * 125000
+        return float(check.get('mbps') or 0.0) * 125000
+    if ('sizeBytes' in p or 'rc' in p) and not direct_complete(p, USABLE_MIN_BYTES):
+        return 0.0
+    pv = p.get('proxyVerify')
+    if pv:
+        out = pv.get('outcome')
+        if out in ('fast', 'usable'):
+            return float(pv.get('mbps') or 0.0) * 125000
+        if out == 'failed':
+            return 0.0
+        if out == 'slow':
+            return min(float(p.get('pureSpeedBps') or 0.0), float(pv.get('mbps') or 0.0) * 125000)
     return float(p.get('pureSpeedBps') or 0.0)
 
 
@@ -253,14 +327,33 @@ def proxy_evidence(status, now):
     return evidence
 
 
+def official_proxy_verify(node: dict, status: dict, proof, retry_probe: dict) -> bool:
+    """Confirm real VLESS+WS tunnel speed without overwriting raw direct measurements."""
+    if not proof or proof[1] < 60 or not is_cf_official(node['ip']):
+        return False
+    if not retry_probe or cf_challenge.fallback(retry_probe):
+        return False
+    if not (direct_complete(retry_probe, MIN_BYTES)
+            and OFFICIAL_VERIFY_FLOOR_BPS <= float(retry_probe.get('pureSpeedBps') or 0.0) < TRIP_MIN_SPEED):
+        return False
+    check = cf_challenge.measure(status, node['endpoint'])
+    retry_probe['proxyVerify'] = check
+    return challenge_passes_speed(check, TRIP_MIN_SPEED)
+
+
 def proxy_grace(nst, proof, first, second):
-    """Allow one extra evaluation per fresh proof, only for moderate slowdowns."""
+    """Allow one extra evaluation per fresh proof, only for moderate slowdowns without live proxy failure."""
     if not proof or nst.get('proxyGraceAt') == proof[0]:
         return False
-    if not all(p and p.get('httpCode') == 200 and p.get('rc') == 0 and is_usable(p) and p['sizeBytes'] >= MIN_BYTES
-               and EMERGENCY_BPS <= p['pureSpeedBps'] < TRIP_MIN_SPEED
-               for p in (first, second)):
-        return False
+    for p in (first, second):
+        if not p or cf_challenge.fallback(p):
+            return False
+        pv = p.get('proxyVerify')
+        if pv and pv.get('outcome') in ('failed', 'slow'):
+            return False
+        if not (direct_complete(p, MIN_BYTES)
+                and EMERGENCY_BPS <= float(p.get('pureSpeedBps') or 0.0) < TRIP_MIN_SPEED):
+            return False
     nst['proxyGraceAt'] = proof[0]
     return True
 
@@ -316,7 +409,7 @@ def main() -> int:
         config_stat = CONFIG.stat()
         primaries, ipv4_backups, other_backups = parse_backend_servers(CONFIG.read_text())
 
-        def set_state(name, value):
+        def set_state(name: str, value: str) -> None:
             # Never apply an old slot's decision to a newly rendered configuration.
             if not os.path.samestat(config_stat, CONFIG.stat()):
                 raise RuntimeError('HAProxy configuration replaced during watchdog pass')
@@ -331,11 +424,9 @@ def main() -> int:
         status = read_json(STATUS_FILE, {})
         source_gen = status.get('sourceGeneratedAt', 0)
         evidence = proxy_evidence(status, observed)
-        assist = {'eligible': len(evidence), 'grace': [], 'initialPreference': None}
+        assist = {'eligible': len(evidence), 'grace': [], 'verified': [], 'initialPreference': None}
 
         state = read_json(STATE_FILE, {'sourceGeneratedAt': source_gen, 'nodes': {}})
-        # A new manifest may leave HAProxy unchanged and servers still in MAINT.
-        # Keep ownership only for the same server name and endpoint.
         state['sourceGeneratedAt'] = source_gen
         previous = state.get('nodes', {})
         state['nodes'] = {
@@ -344,29 +435,61 @@ def main() -> int:
         }
         nodes_state = state['nodes']
 
-        up_primaries = {n['name'] for n in primaries if statuses.get(n['name'], '').startswith('UP')}
+        def owns_maint(name: str, st: str) -> bool:
+            if not st.startswith('MAINT'):
+                return False
+            nst = nodes_state.get(name) or {}
+            return bool(nst.get('tripped_by_watchdog') or nst.get('yielded_by_watchdog'))
 
-        results = []
-        backup_results = []
-        tripped = []
-        recovered = []
-        last_primary_candidate = None
-        active_backup_name = None
-        decision = {'reason': 'primary'}
-        started_on_backup = not up_primaries
+        initial_up_primaries = {n['name'] for n in primaries if statuses.get(n['name'], '').startswith('UP')}
+        started_on_backup = not initial_up_primaries
         if not started_on_backup:
             state.pop('backupGuard', None)
 
-        # Phase 1: Evaluate primaries (defer tripping the last UP primary until backups are checked)
+        incumbent_bk = next((b for b in ipv4_backups if statuses.get(b['name'], '').startswith('UP')), None)
+        cached_bk_probes = {}
+
+        def active_fast_backup_floor() -> float:
+            if not started_on_backup or incumbent_bk is None:
+                return RECOVER_MIN_SPEED
+            bname = incumbent_bk['name']
+            if bname not in cached_bk_probes:
+                cached_bk_probes[bname] = measured(incumbent_bk, status)
+            bp = cached_bk_probes[bname]
+            if not is_usable(bp):
+                return RECOVER_MIN_SPEED
+            bspeed = probe_speed({'probe': bp})
+            if bspeed >= HIGH_BACKUP_BPS:
+                return max(RECOVER_MIN_SPEED, min(9_375_000.0, 0.75 * bspeed))
+            return RECOVER_MIN_SPEED
+
+        max_recover_gap = 210 if cf_stability.peak(observed) else 390
+        results = []
+        backup_results = []
+        tripped = []
+        yielded = []
+        recovered = []
+        active_backup_name = None
+        decision = {'reason': 'primary'}
+
+        # =====================================================================
+        # Phase 1: Pure Measurement & Planning (ZERO HAProxy state mutations!)
+        # =====================================================================
         for n in primaries:
-            name, ip, port = n['name'], n['ip'], n['port']
+            name = n['name']
             st_before = statuses.get(name, 'UNKNOWN')
-            nst = nodes_state.setdefault(name, {'endpoint': n['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0})
+            nst = nodes_state.setdefault(
+                name,
+                {'endpoint': n['endpoint'], 'tripped_by_watchdog': False,
+                 'yielded_by_watchdog': False, 'recover_passes': 0},
+            )
             if nst.get('endpoint') != n['endpoint']:
-                nst = {'endpoint': n['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0}
+                nst = {'endpoint': n['endpoint'], 'tripped_by_watchdog': False,
+                       'yielded_by_watchdog': False, 'recover_passes': 0}
                 nodes_state[name] = nst
 
             action = 'none'
+            plan = 'unmanaged'
             probe = None
             retry_probe = None
 
@@ -374,41 +497,64 @@ def main() -> int:
                 probe = measured(n, status)
                 if is_pass(probe, TRIP_MIN_SPEED):
                     nst['tripped_by_watchdog'] = False
+                    nst['yielded_by_watchdog'] = False
                     nst['recover_passes'] = 0
+                    nst.pop('recover_observed', None)
+                    plan = 'keep_up'
+                elif is_check_unavailable(probe):
+                    action = 'challenge_check_unavailable'
+                    plan = 'keep_up'
                 else:
                     time.sleep(2)
                     retry_probe = measured(n, status)
                     if is_pass(retry_probe, TRIP_MIN_SPEED):
                         nst['tripped_by_watchdog'] = False
+                        nst['yielded_by_watchdog'] = False
                         nst['recover_passes'] = 0
+                        nst.pop('recover_observed', None)
+                        plan = 'keep_up'
+                    elif is_check_unavailable(retry_probe):
+                        action = 'challenge_check_unavailable'
+                        plan = 'keep_up'
+                    elif official_proxy_verify(n, status, evidence.get(n['endpoint']), retry_probe):
+                        nst['tripped_by_watchdog'] = False
+                        nst['yielded_by_watchdog'] = False
+                        nst['recover_passes'] = 0
+                        nst.pop('recover_observed', None)
+                        action = 'proxy_verified'
+                        assist['verified'].append(name)
+                        plan = 'keep_up'
                     elif proxy_grace(nst, evidence.get(n['endpoint']), probe, retry_probe):
                         action = 'proxy_grace'
                         assist['grace'].append(name)
+                        plan = 'keep_up'
                     else:
-                        other_up_primaries = len([x for x in up_primaries if x != name])
-                        if other_up_primaries >= 1:
-                            set_state(name, 'maint')
-                            up_primaries.discard(name)
-                            nst['tripped_by_watchdog'] = True
-                            nst['recover_passes'] = 0
-                            action = 'tripped'
-                            tripped.append(name)
-                        else:
-                            last_primary_candidate = n
-                            action = 'pending_backup_compare'
-            elif st_before.startswith('MAINT') and nst.get('tripped_by_watchdog'):
+                        plan = 'want_trip'
+            elif owns_maint(name, st_before):
                 probe = measured(n, status)
-                if is_pass(probe, RECOVER_MIN_SPEED):
-                    nst['recover_passes'] = int(nst.get('recover_passes', 0)) + 1
+                prev_obs = nst.get('recover_observed')
+                prev_passes = int(nst.get('recover_passes') or 0)
+                # Consecutive check: if recover_observed was recorded, enforce max_recover_gap;
+                # if legacy state had recover_passes without timestamp, allow one transition then stamp.
+                consecutive = prev_passes > 0 and (
+                    prev_obs is None or 0 <= observed - int(prev_obs) <= max_recover_gap
+                )
+                base_passes = prev_passes if consecutive else 0
+                recover_floor = active_fast_backup_floor() if is_pass(probe, RECOVER_MIN_SPEED) else RECOVER_MIN_SPEED
+                if is_pass(probe, recover_floor):
+                    nst['recover_passes'] = base_passes + 1
+                    nst['recover_observed'] = observed
                     if nst['recover_passes'] >= RECOVER_STREAK:
-                        set_state(name, 'ready')
-                        up_primaries.add(name)
-                        nst['tripped_by_watchdog'] = False
-                        nst['recover_passes'] = 0
-                        action = 'recovered'
-                        recovered.append(name)
+                        plan = 'want_recover'
+                    else:
+                        plan = 'stay_maint'
                 else:
+                    # Any missed threshold, faster-backup hold, timeout, or unavailable resets streak to 0.
                     nst['recover_passes'] = 0
+                    nst.pop('recover_observed', None)
+                    plan = 'stay_maint'
+                    if is_pass(probe, RECOVER_MIN_SPEED):
+                        action = 'held_for_faster_backup'
 
             entry = {
                 'name': name,
@@ -417,6 +563,7 @@ def main() -> int:
                 'action': action,
                 'trippedByWatchdog': bool(nst.get('tripped_by_watchdog')),
                 'recoverPasses': int(nst.get('recover_passes', 0)),
+                '_plan': plan,
             }
             if n['endpoint'] in evidence:
                 entry['proxyMinimumMbps'] = evidence[n['endpoint']][1]
@@ -426,193 +573,340 @@ def main() -> int:
                 entry['retryProbe'] = retry_probe
             results.append(entry)
 
-        # If a later primary recovered while an earlier last_primary_candidate was deferred, trip the deferred one now
-        if last_primary_candidate is not None and len(up_primaries) >= 2:
-            lname = last_primary_candidate['name']
-            set_state(lname, 'maint')
-            up_primaries.discard(lname)
-            nodes_state[lname]['tripped_by_watchdog'] = True
-            nodes_state[lname]['recover_passes'] = 0
-            tripped.append(lname)
-            for r in results:
-                if r['name'] == lname:
-                    r['action'] = 'tripped'
-                    r['trippedByWatchdog'] = True
-                    break
-            last_primary_candidate = None
+        res_by_name = {r['name']: r for r in results}
 
-        # Phase 2: Backup-aware peak degradation guard
-        if len(up_primaries) >= 1 and last_primary_candidate is None:
-            # Case A: Normal healthy primary mode; restore any watchdog-tripped ipv4 backups
-            for b in ipv4_backups:
-                bname = b['name']
-                bst = statuses.get(bname, 'UNKNOWN')
-                bnst = nodes_state.get(bname)
-                if bnst and bnst.get('endpoint') == b['endpoint'] and bnst.get('tripped_by_watchdog') and bst.startswith('MAINT'):
-                    set_state(bname, 'ready')
-                    bnst['tripped_by_watchdog'] = False
-                    bnst['recover_passes'] = 0
-                    recovered.append(bname)
+        # =====================================================================
+        # Phase 2: Replacement-First Execution & Live Verification
+        # =====================================================================
+        try:
+            # Step 2.1: Bring up any normal recovering primaries FIRST, then re-read live status.
+            recover_candidates = [r for r in results if r['_plan'] == 'want_recover']
+            for r in recover_candidates:
+                set_state(r['name'], 'ready')
+
+            live_statuses = get_haproxy_statuses() if recover_candidates else dict(statuses)
+
+            for r in recover_candidates:
+                rname = r['name']
+                nst = nodes_state[rname]
+                if live_statuses.get(rname, '').startswith('UP'):
+                    nst['tripped_by_watchdog'] = False
+                    nst['yielded_by_watchdog'] = False
+                    nst['recover_passes'] = 0
+                    nst.pop('recover_observed', None)
+                    r['trippedByWatchdog'] = False
+                    r['recoverPasses'] = 0
+                    r['action'] = 'recovered'
+                    r['_plan'] = 'confirmed_up'
+                    recovered.append(rname)
+                else:
+                    # Target remained DOWN/not-UP after ready: never treat as an active replacement!
+                    nst['tripped_by_watchdog'] = False
+                    nst['yielded_by_watchdog'] = False
+                    nst['recover_passes'] = 0
+                    nst.pop('recover_observed', None)
+                    r['trippedByWatchdog'] = False
+                    r['recoverPasses'] = 0
+                    r['action'] = 'recover_target_not_up'
+                    r['_plan'] = 'recover_failed'
+
+            if not recover_candidates:
+                live_statuses = get_haproxy_statuses()
+
+            healthy_online_primaries = [
+                r for r in results
+                if r['_plan'] in ('keep_up', 'confirmed_up')
+                and live_statuses.get(r['name'], '').startswith('UP')
+            ]
+            want_trip = [r for r in results if r['_plan'] == 'want_trip']
+
+            if len(healthy_online_primaries) >= 1:
+                # Safe to retire all failing primaries because >=1 healthy primary is confirmed UP now.
+                for r in want_trip:
+                    rname = r['name']
+                    if live_statuses.get(rname, '').startswith('UP'):
+                        set_state(rname, 'maint')
+                        live_statuses[rname] = 'MAINT'
+                    nst = nodes_state[rname]
+                    nst['tripped_by_watchdog'] = True
+                    nst['yielded_by_watchdog'] = False
+                    nst['recover_passes'] = 0
+                    nst.pop('recover_observed', None)
+                    r['trippedByWatchdog'] = True
+                    r['recoverPasses'] = 0
+                    r['action'] = 'tripped'
+                    tripped.append(rname)
+
+                # Restore only watchdog-owned MAINT backups (never touch operator MAINT).
+                for b in ipv4_backups:
+                    bname = b['name']
+                    bst = live_statuses.get(bname, statuses.get(bname, 'UNKNOWN'))
+                    bnst = nodes_state.get(bname)
+                    if bnst and bnst.get('endpoint') == b['endpoint'] and owns_maint(bname, bst):
+                        set_state(bname, 'ready')
+                        bnst['tripped_by_watchdog'] = False
+                        bnst['yielded_by_watchdog'] = False
+                        bnst['recover_passes'] = 0
+                        recovered.append(bname)
+                        backup_results.append({
+                            'name': bname,
+                            'endpoint': b['endpoint'],
+                            'statusBefore': bst,
+                            'action': 'recovered',
+                            'trippedByWatchdog': False,
+                        })
+            else:
+                # Case B: Zero healthy primaries confirmed UP -> evaluate backups before retiring any UP primary!
+                for b in ipv4_backups:
+                    bname = b['name']
+                    bst = live_statuses.get(bname, statuses.get(bname, 'UNKNOWN'))
+                    bnst = nodes_state.setdefault(
+                        bname,
+                        {'endpoint': b['endpoint'], 'tripped_by_watchdog': False,
+                         'yielded_by_watchdog': False, 'recover_passes': 0},
+                    )
+                    if bnst.get('endpoint') != b['endpoint']:
+                        bnst = {'endpoint': b['endpoint'], 'tripped_by_watchdog': False,
+                                'yielded_by_watchdog': False, 'recover_passes': 0}
+                        nodes_state[bname] = bnst
+                    managed = owns_maint(bname, bst)
+                    if bname in cached_bk_probes:
+                        bprobe = cached_bk_probes[bname]
+                    else:
+                        bprobe = measured(b, status) if bst.startswith('UP') or managed else None
                     backup_results.append({
                         'name': bname,
                         'endpoint': b['endpoint'],
                         'statusBefore': bst,
-                        'action': 'recovered',
-                        'trippedByWatchdog': False,
+                        'action': 'none',
+                        'trippedByWatchdog': bool(bnst.get('tripped_by_watchdog')),
+                        'yieldedByWatchdog': bool(bnst.get('yielded_by_watchdog')),
+                        'probe': bprobe,
                     })
-        else:
-            # Case B: Peak degradation mode (all primaries below TRIP_MIN_SPEED)
-            for b in ipv4_backups:
-                bname = b['name']
-                bst = statuses.get(bname, 'UNKNOWN')
-                bnst = nodes_state.setdefault(bname, {'endpoint': b['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0})
-                if bnst.get('endpoint') != b['endpoint']:
-                    bnst = {'endpoint': b['endpoint'], 'tripped_by_watchdog': False, 'recover_passes': 0}
-                    nodes_state[bname] = bnst
-                # A fast probe cannot make a DOWN or operator-disabled server eligible.
-                managed = bst.startswith('MAINT') and bnst['tripped_by_watchdog']
-                bprobe = measured(b, status) if bst.startswith('UP') or managed else None
-                backup_results.append({
-                    'name': bname,
-                    'endpoint': b['endpoint'],
-                    'statusBefore': bst,
-                    'action': 'none',
-                    'trippedByWatchdog': bool(bnst.get('tripped_by_watchdog')),
-                    'probe': bprobe,
-                })
 
-            usable_primaries = [r for r in results if is_usable(r.get('retryProbe') or r.get('probe'))]
-            best_pri = max(usable_primaries, key=probe_speed) if usable_primaries else None
+                eligible_rescue_primaries = [
+                    r for r in results
+                    if (live_statuses.get(r['name'], '').startswith('UP') or owns_maint(r['name'], live_statuses.get(r['name'], '')))
+                    and is_usable(r.get('retryProbe') or r.get('probe'))
+                ]
+                best_pri = max(eligible_rescue_primaries, key=probe_speed) if eligible_rescue_primaries else None
 
-            usable_backups = [r for r in backup_results if is_usable(r.get('probe'))]
-            best_bk = max(usable_backups, key=probe_speed) if usable_backups else None
+                usable_backups = [r for r in backup_results if is_usable(r.get('probe'))]
+                best_bk = max(usable_backups, key=probe_speed) if usable_backups else None
 
-            active_entry = next((r for r in backup_results if r['statusBefore'].startswith('UP')), None)
-            decision = {'reason': 'no_usable_backup',
-                        'previous': active_entry['name'] if active_entry and started_on_backup else None}
-            use_backups = False
-            if best_bk is not None:
-                best_bk_speed = probe_speed(best_bk)
-                best_pri_speed = probe_speed(best_pri) if best_pri is not None else 0.0
-                if (last_primary_candidate is None and is_usable((active_entry or {}).get('probe'))
-                        and probe_speed(active_entry) >= EMERGENCY_BPS):
-                    # Do not bounce to an unconfirmed recovering primary on a small speed dip.
-                    use_backups = True
-                elif best_pri is None:
-                    use_backups = True
-                elif best_bk_speed >= TRIP_MIN_SPEED:
-                    use_backups = True
-                elif last_primary_candidate is None and best_bk_speed >= best_pri_speed * 0.90:
-                    use_backups = True
-                elif last_primary_candidate is not None and best_bk_speed >= best_pri_speed * 1.15:
-                    use_backups = True
+                active_entry = next((r for r in backup_results if live_statuses.get(r['name'], r['statusBefore']).startswith('UP')), None)
+                decision = {
+                    'reason': 'no_usable_backup',
+                    'previous': active_entry['name'] if active_entry and started_on_backup else None,
+                }
 
-            if use_backups and best_bk is not None:
-                current = active_entry if started_on_backup else None
-                if current is None:
-                    preferred = initial_backup(usable_backups, best_bk, evidence)
-                    if preferred is not best_bk:
-                        assist['initialPreference'] = preferred['name']
-                        best_bk = preferred
-                chosen_bk, decision = choose_backup(state, current, best_bk, int(time.time()))
-                target = chosen_bk['name']
-                # Bring up the replacement before retiring the incumbent or last primary.
-                if chosen_bk['statusBefore'].startswith('MAINT'):
-                    set_state(target, 'ready')
-                    chosen_bk['action'] = 'recovered'
-                    recovered.append(target)
-                    nodes_state[target]['tripped_by_watchdog'] = False
-                    nodes_state[target]['recover_passes'] = 0
-                    chosen_bk['trippedByWatchdog'] = False
+                has_pending_up_primaries = any(live_statuses.get(r['name'], '').startswith('UP') for r in want_trip)
+                use_backups = False
+                if best_bk is not None:
+                    best_bk_speed = probe_speed(best_bk)
+                    best_pri_speed = probe_speed(best_pri) if best_pri is not None else 0.0
+                    if (not has_pending_up_primaries and active_entry is not None
+                            and is_usable(active_entry.get('probe'))
+                            and probe_speed(active_entry) >= EMERGENCY_BPS):
+                        use_backups = True
+                    elif best_pri is None:
+                        use_backups = True
+                    elif best_bk_speed >= TRIP_MIN_SPEED:
+                        use_backups = True
+                    elif not has_pending_up_primaries and best_bk_speed >= best_pri_speed * 0.90:
+                        use_backups = True
+                    elif has_pending_up_primaries and best_bk_speed >= best_pri_speed * 1.15:
+                        use_backups = True
 
-                if not get_haproxy_statuses().get(target, '').startswith('UP'):
-                    decision['reason'] = 'target_not_ready'
-                    active_backup_name = current['name'] if current else None
-                else:
-                    active_backup_name = target
-                    if chosen_bk['action'] == 'none':
-                        chosen_bk['action'] = 'selected_active_backup'
-                    chosen_bk_speed = probe_speed(chosen_bk)
-                    chosen_idx = next(i for i, b in enumerate(ipv4_backups) if b['name'] == target)
-                    bk_by_name = {r['name']: r for r in backup_results}
-                    if last_primary_candidate is not None:
-                        lname = last_primary_candidate['name']
-                        set_state(lname, 'maint')
-                        up_primaries.discard(lname)
-                        nodes_state[lname]['tripped_by_watchdog'] = True
-                        nodes_state[lname]['recover_passes'] = 0
-                        tripped.append(lname)
-                        for r in results:
-                            if r['name'] == lname:
-                                r['action'] = 'tripped'
-                                r['trippedByWatchdog'] = True
+                backup_activated = False
+                if use_backups and best_bk is not None:
+                    current = active_entry if started_on_backup else None
+                    cand_bk = best_bk
+                    if current is None:
+                        preferred = initial_backup(usable_backups, cand_bk, evidence)
+                        if preferred is not cand_bk:
+                            assist['initialPreference'] = preferred['name']
+                            cand_bk = preferred
+                    chosen_bk, decision = choose_backup(state, current, cand_bk, int(time.time()))
+                    target = chosen_bk['name']
+                    target_st = live_statuses.get(target, chosen_bk['statusBefore'])
+                    if owns_maint(target, target_st):
+                        set_state(target, 'ready')
+                        live_statuses = get_haproxy_statuses()
+                    else:
+                        live_statuses = get_haproxy_statuses()
+
+                    if live_statuses.get(target, '').startswith('UP'):
+                        backup_activated = True
+                        active_backup_name = target
+                        nodes_state[target]['tripped_by_watchdog'] = False
+                        nodes_state[target]['yielded_by_watchdog'] = False
+                        nodes_state[target]['recover_passes'] = 0
+                        chosen_bk['trippedByWatchdog'] = False
+                        chosen_bk['yieldedByWatchdog'] = False
+                        if target_st.startswith('MAINT'):
+                            chosen_bk['action'] = 'recovered'
+                            recovered.append(target)
+                        elif chosen_bk['action'] == 'none':
+                            chosen_bk['action'] = 'selected_active_backup'
+
+                        # Replacement backup is confirmed UP: now safe to retire failing UP primaries!
+                        for r in want_trip:
+                            rname = r['name']
+                            if live_statuses.get(rname, '').startswith('UP'):
+                                set_state(rname, 'maint')
+                                live_statuses[rname] = 'MAINT'
+                            nodes_state[rname]['tripped_by_watchdog'] = True
+                            nodes_state[rname]['yielded_by_watchdog'] = False
+                            nodes_state[rname]['recover_passes'] = 0
+                            nodes_state[rname].pop('recover_observed', None)
+                            r['trippedByWatchdog'] = True
+                            r['recoverPasses'] = 0
+                            r['action'] = 'tripped'
+                            tripped.append(rname)
+
+                        chosen_bk_speed = probe_speed(chosen_bk)
+                        chosen_idx = next(i for i, b in enumerate(ipv4_backups) if b['name'] == target)
+                        bk_by_name = {r['name']: r for r in backup_results}
+                        for idx, b in enumerate(ipv4_backups):
+                            bname = b['name']
+                            if bname == active_backup_name:
+                                continue
+                            b_entry = bk_by_name[bname]
+                            if not live_statuses.get(bname, '').startswith('UP'):
+                                continue
+                            is_before = idx < chosen_idx
+                            b_probe = b_entry.get('probe')
+                            b_faulty = not is_pass(b_probe, TRIP_MIN_SPEED)
+                            is_slower = (not is_usable(b_probe) or probe_speed(b_entry) < chosen_bk_speed * 0.85)
+                            if is_before or is_slower:
+                                set_state(bname, 'maint')
+                                live_statuses[bname] = 'MAINT'
+                                nodes_state[bname]['recover_passes'] = 0
+                                if b_faulty:
+                                    nodes_state[bname]['tripped_by_watchdog'] = True
+                                    nodes_state[bname]['yielded_by_watchdog'] = False
+                                    b_entry['trippedByWatchdog'] = True
+                                    b_entry['yieldedByWatchdog'] = False
+                                    b_entry['action'] = 'tripped'
+                                    tripped.append(bname)
+                                else:
+                                    # Healthy backup yielding slot precedence: NOT a fault trip!
+                                    nodes_state[bname]['tripped_by_watchdog'] = False
+                                    nodes_state[bname]['yielded_by_watchdog'] = True
+                                    b_entry['trippedByWatchdog'] = False
+                                    b_entry['yieldedByWatchdog'] = True
+                                    b_entry['action'] = 'strategic_yield'
+                                    yielded.append(bname)
+                    else:
+                        decision['reason'] = 'target_not_ready'
+                        if current and live_statuses.get(current['name'], '').startswith('UP'):
+                            backup_activated = True
+                            active_backup_name = current['name']
+
+                if not backup_activated:
+                    # Emergency Primary Rescue ONLY when no safe usable backup is online.
+                    up_want_trip = [r for r in want_trip if live_statuses.get(r['name'], '').startswith('UP')]
+                    if best_pri is not None:
+                        best_pri_name = best_pri['name']
+                        best_pri_speed = probe_speed(best_pri)
+                        # Prefer keeping an already-UP usable primary within 80% of best_pri without churn
+                        keep_existing = None
+                        for r in sorted(up_want_trip, key=probe_speed, reverse=True):
+                            if is_usable(r.get('retryProbe') or r.get('probe')) and probe_speed(r) >= best_pri_speed * 0.80:
+                                keep_existing = r
                                 break
 
-                    for idx, b in enumerate(ipv4_backups):
-                        bname = b['name']
-                        if bname == active_backup_name:
-                            continue
-                        b_entry = bk_by_name[bname]
-                        is_before = idx < chosen_idx
-                        is_slow_or_unusable = (
-                            not is_usable(b_entry.get('probe'))
-                            or probe_speed(b_entry) < chosen_bk_speed * 0.85
-                        )
-                        if (is_before or is_slow_or_unusable) and b_entry['statusBefore'].startswith('UP'):
-                            set_state(bname, 'maint')
-                            nodes_state[bname]['tripped_by_watchdog'] = True
-                            nodes_state[bname]['recover_passes'] = 0
-                            b_entry['trippedByWatchdog'] = True
-                            b_entry['action'] = 'tripped'
-                            tripped.append(bname)
-            elif best_pri is not None:
-                decision['reason'] = 'primary_fallback'
-                best_pri_name = best_pri['name']
-                best_pri_speed = probe_speed(best_pri)
-                if last_primary_candidate is not None:
-                    lname = last_primary_candidate['name']
-                    last_entry = next(r for r in results if r['name'] == lname)
-                    last_probe = last_entry.get('retryProbe') or last_entry.get('probe')
-                    last_speed = probe_speed(last_entry)
-                    if is_usable(last_probe) and last_speed >= best_pri_speed * 0.80:
-                        last_entry['action'] = 'kept_as_best_primary'
-                    else:
-                        if best_pri['statusBefore'].startswith('MAINT'):
-                            set_state(best_pri_name, 'ready')
-                            up_primaries.add(best_pri_name)
-                            nodes_state[best_pri_name]['tripped_by_watchdog'] = False
-                            nodes_state[best_pri_name]['recover_passes'] = 0
-                            best_pri['trippedByWatchdog'] = False
-                            best_pri['recoverPasses'] = 0
-                            best_pri['action'] = 'recovered'
-                            recovered.append(best_pri_name)
-                        if lname != best_pri_name:
-                            set_state(lname, 'maint')
-                            up_primaries.discard(lname)
-                            nodes_state[lname]['tripped_by_watchdog'] = True
-                            nodes_state[lname]['recover_passes'] = 0
-                            last_entry['trippedByWatchdog'] = True
-                            last_entry['action'] = 'tripped'
-                            tripped.append(lname)
-                else:
-                    set_state(best_pri_name, 'ready')
-                    up_primaries.add(best_pri_name)
-                    nodes_state[best_pri_name]['tripped_by_watchdog'] = False
-                    nodes_state[best_pri_name]['recover_passes'] = 0
-                    best_pri['trippedByWatchdog'] = False
-                    best_pri['recoverPasses'] = 0
-                    best_pri['action'] = 'recovered'
-                    recovered.append(best_pri_name)
-            elif last_primary_candidate is not None:
-                # No usable backup and no usable primary; keep last primary untouched (HAProxy still has cf-fallback)
-                lname = last_primary_candidate['name']
-                for r in results:
-                    if r['name'] == lname:
-                        r['action'] = 'skip_trip_no_usable_alternative'
-                        break
+                        rescue_confirmed_name = None
+                        if keep_existing is not None:
+                            rescue_confirmed_name = keep_existing['name']
+                            keep_existing['action'] = 'kept_as_best_primary_emergency'
+                        else:
+                            if owns_maint(best_pri_name, live_statuses.get(best_pri_name, '')):
+                                set_state(best_pri_name, 'ready')
+                                live_statuses = get_haproxy_statuses()
+                            if live_statuses.get(best_pri_name, '').startswith('UP'):
+                                rescue_confirmed_name = best_pri_name
+                                nodes_state[best_pri_name]['tripped_by_watchdog'] = False
+                                nodes_state[best_pri_name]['yielded_by_watchdog'] = False
+                                nodes_state[best_pri_name]['recover_passes'] = 0
+                                best_pri['trippedByWatchdog'] = False
+                                best_pri['recoverPasses'] = 0
+                                best_pri['action'] = 'emergency_primary_rescue'
+                                recovered.append(best_pri_name)
 
-        # Recompute backup count cleanly
+                        if rescue_confirmed_name is not None:
+                            decision['reason'] = 'primary_fallback'
+                            decision['emergencyRescue'] = True
+                            decision['rescuedPrimary'] = rescue_confirmed_name
+                            assist['emergencyRescue'] = rescue_confirmed_name
+                            # Confirm rescue target is still UP before retiring strictly worse UP primaries!
+                            live_statuses = get_haproxy_statuses()
+                            if live_statuses.get(rescue_confirmed_name, '').startswith('UP'):
+                                for r in up_want_trip:
+                                    rname = r['name']
+                                    if rname == rescue_confirmed_name:
+                                        continue
+                                    set_state(rname, 'maint')
+                                    live_statuses[rname] = 'MAINT'
+                                    nodes_state[rname]['tripped_by_watchdog'] = True
+                                    nodes_state[rname]['yielded_by_watchdog'] = False
+                                    nodes_state[rname]['recover_passes'] = 0
+                                    r['trippedByWatchdog'] = True
+                                    r['action'] = 'tripped'
+                                    tripped.append(rname)
+                        elif up_want_trip:
+                            # Rescue candidate failed to come UP: preserve best currently-UP path!
+                            keeper = max(up_want_trip, key=probe_speed)
+                            keeper['action'] = 'skip_trip_rescue_target_down'
+                            decision['reason'] = 'preserve_last_up_primary'
+                            decision['emergencyRescue'] = True
+                            live_statuses = get_haproxy_statuses()
+                            if live_statuses.get(keeper['name'], '').startswith('UP'):
+                                for r in up_want_trip:
+                                    if r['name'] == keeper['name']:
+                                        continue
+                                    set_state(r['name'], 'maint')
+                                    live_statuses[r['name']] = 'MAINT'
+                                    nodes_state[r['name']]['tripped_by_watchdog'] = True
+                                    nodes_state[r['name']]['recover_passes'] = 0
+                                    r['trippedByWatchdog'] = True
+                                    r['action'] = 'tripped'
+                                    tripped.append(r['name'])
+                    elif up_want_trip:
+                        # No usable backup and no usable primary: keep best/last UP primary untouched!
+                        keeper = max(up_want_trip, key=probe_speed)
+                        keeper['action'] = 'skip_trip_no_usable_alternative'
+                        live_statuses = get_haproxy_statuses()
+                        if live_statuses.get(keeper['name'], '').startswith('UP'):
+                            for r in up_want_trip:
+                                if r['name'] == keeper['name']:
+                                    continue
+                                set_state(r['name'], 'maint')
+                                live_statuses[r['name']] = 'MAINT'
+                                nodes_state[r['name']]['tripped_by_watchdog'] = True
+                                nodes_state[r['name']]['recover_passes'] = 0
+                                r['trippedByWatchdog'] = True
+                                r['action'] = 'tripped'
+                                tripped.append(r['name'])
+        except Exception as exc:
+            # Config replaced or admin.sock interrupted mid-commit: re-read actual state and reconcile ownership.
+            decision['aborted'] = str(exc)
+
+        for r in results:
+            r.pop('_plan', None)
+
+        # Re-read authoritative post-commit statuses and reconcile maintenance ownership strictly
         post_statuses = get_haproxy_statuses()
+        if os.path.samestat(config_stat, CONFIG.stat()):
+            for srv in primaries + ipv4_backups:
+                sname = srv['name']
+                pst = post_statuses.get(sname, '')
+                nst = nodes_state.get(sname)
+                if nst and not pst.startswith('MAINT'):
+                    nst['tripped_by_watchdog'] = False
+                    nst['yielded_by_watchdog'] = False
+
         post_primaries = sorted(n['name'] for n in primaries
                                 if post_statuses.get(n['name'], '').startswith('UP'))
         actual = next((b for b in ipv4_backups
@@ -637,13 +931,13 @@ def main() -> int:
 
         history_ok = True
         try:
+            # Note: ONLY real fault trips ('tripped'), NEVER strategic_yield ('yielded'), enter tripped history!
             cf_stability.record(DIR, observed, primaries + ipv4_backups, statuses, failures,
                                 results + backup_results, tripped)
         except (OSError, cf_stability.sqlite3.Error):
             history_ok = False
             print('Cannot persist watchdog history', file=sys.stderr)
 
-        # Keep raw direct timings in the report. Never present the HTML as throughput.
         checks = {}
         for entry in results + backup_results:
             probe = entry.get('retryProbe') or entry.get('probe')
@@ -663,6 +957,7 @@ def main() -> int:
             'sourceGeneratedAt': source_gen,
             'checkedAt': now_iso,
             'tripped': tripped,
+            'yielded': yielded,
             'recovered': recovered,
             'upPrimariesAfter': post_primaries,
             'backupDecision': decision,
@@ -683,6 +978,7 @@ def main() -> int:
             'peak': cf_stability.peak(observed),
             'checkedAt': now_iso,
             'tripped': tripped,
+            'yielded': yielded,
             'recovered': recovered,
             'upPrimariesAfter': post_primaries,
             'backupDecision': decision,

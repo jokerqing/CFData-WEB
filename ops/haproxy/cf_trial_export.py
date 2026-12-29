@@ -74,11 +74,16 @@ def production(gen):
 
 def running():
     # Type=oneshot remains 'activating' for the whole download.
+    # Ignore <0.1s empty wakeups of cfdata-retest.timer when no pending work exists.
     output = subprocess.check_output(
         ['systemctl','show','--value','-p','ActiveState',
          'cfdata-retest.service','cfdata-hk-watch.service'], text=True, timeout=3)
     states = output.split()
-    return len(states) != 2 or any(x not in ('inactive','failed') for x in states)
+    if len(states) != 2:
+        return True
+    retest_busy = states[0] not in ('inactive', 'failed') and (ROOT / 'pending.json').exists()
+    hk_busy = states[1] not in ('inactive', 'failed')
+    return retest_busy or hk_busy
 
 
 def near_scan(runtime, now, guard=32, gen=None):

@@ -22,6 +22,9 @@ type hkSample struct {
 	Colo       string           `json:"colo,omitempty"`
 	Handshakes int              `json:"handshakes"`
 	AverageMS  float64          `json:"averageMs,omitempty"`
+	StartedAt  int64            `json:"startedAt,omitempty"`
+	FinishedAt int64            `json:"finishedAt,omitempty"`
+	Overlap    bool             `json:"overlap,omitempty"`
 	Proof      *proxySpeedProof `json:"proof,omitempty"`
 }
 
@@ -88,9 +91,36 @@ func observeHK(ctx context.Context, ip string, ws wsProbeConfig) hkSample {
 		s.Outcome = "handshake"
 		return s
 	}
+	// Yield to production fault checks, delayed retest, or scheduled L3 downloads.
+	waitDeadline := time.Now().Add(20 * time.Second)
+	for proxyIsBusyFor("hk-watch") && time.Now().Before(waitDeadline) {
+		select {
+		case <-ctx.Done():
+			s.Outcome = "deferred_busy"
+			return s
+		case <-time.After(time.Second):
+		}
+	}
+	if proxyIsBusyFor("hk-watch") {
+		s.Outcome = "deferred_busy"
+		return s
+	}
 	// Measure high-latency candidates too, but keep the WS gate for admission.
 	s.Outcome = "download"
+	dlStart := time.Now()
+	s.StartedAt = dlStart.Unix()
+	release := acquireProxyLease("hk-watch", 70*time.Second)
 	_, msg, enabled := runProxySpeedTestWithMinimum(ctx, ip, 443, googleProxySpeedURL, 50)
+	dlEnd := time.Now()
+	s.FinishedAt = max(s.StartedAt, dlEnd.Unix())
+	recordProxyTransferWindow("hk-watch", dlStart, dlEnd)
+	release()
+	if proxyWindowOverlapped("hk-watch", dlStart, dlEnd) {
+		proxySpeedProofs.Delete(s.Endpoint)
+		s.Overlap = true
+		s.Outcome = "overlap"
+		return s
+	}
 	if !enabled || msg != "" {
 		return s
 	}

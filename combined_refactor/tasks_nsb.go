@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -811,10 +812,14 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 		return
 	}
 
-	sortNSBResults(nsbResults, 0)
-	if resultLimit > 0 && len(nsbResults) > resultLimit {
-		nsbResults = nsbResults[:resultLimit]
+	funnel := proxyFunnelStats{
+		InputParsed: len(expandedEntries),
+		L1Passed:    len(nsbResults),
 	}
+	if resultLimit > 0 && len(nsbResults) > resultLimit {
+		funnel.L1Truncated = len(nsbResults) - resultLimit
+	}
+	nsbResults = capNSBScanResultsPreservingRegions(nsbResults, resultLimit)
 	sortedScanRows := make([]nsbScanMessage, 0, len(nsbResults))
 	for i := range nsbResults {
 		msg := nsbResults[i].toNSBLiveMessage("", compact)
@@ -842,8 +847,12 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 		if probeCanceled {
 			wasCanceled = true
 		}
+		funnel.WSProbed = len(nsbResults)
 		nsbResults = filterWSHealthyResults(nsbResults)
+		funnel.WSPassed = len(nsbResults)
+		funnel.WSRejected = max(0, funnel.WSProbed-funnel.WSPassed)
 		if len(nsbResults) == 0 {
+			latestProxyFunnel.Store(funnel)
 			if wasCanceled || ctx.Err() != nil {
 				session.sendWSMessage("log", "WebSocket 探测已终止，当前没有完整通过探测的节点")
 				return
@@ -861,8 +870,16 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 	}
 
 	var proxyAlternatives map[string][]iptestResult
-	if _, proxyEnabled, _ := loadProxySpeedConfig(); proxyEnabled {
+	_, proxyEnabled, _ := loadProxySpeedConfig()
+	if proxyEnabled {
+		preMergeCount := len(nsbResults)
 		nsbResults, proxyAlternatives = groupProxySpeedCandidates(nsbResults)
+		funnel.DistinctIPs = len(nsbResults)
+		funnel.AltPortsMerged = max(0, preMergeCount-len(nsbResults))
+		nsbResults = prioritizeProxySpeedCandidates(nsbResults)
+		if speedTest > 1 {
+			speedTest = 1
+		}
 	}
 	completionStatus := "complete"
 	completionMessage := "测试完成"
@@ -875,7 +892,25 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 		session.sendWSMessage("log", fmt.Sprintf("开始测速：%d 条记录，线程数=%d，目标上限=%d，测速阈值=%.2fMB/s", len(nsbResults), speedTest, speedLimit, speedMin))
 
 		reportNSBProgress(session, "speed", 0, speedLimit, "测速中")
-		speedCanceled := runNSBSpeedWorkers(ctx, nsbResults, speedTest, speedLimit, speedMin, lossMax, func(tested, qualified int) {
+		l3Ctx := ctx
+		var l3Cancel context.CancelFunc
+		var l3BudgetHit atomic.Bool
+		if proxyEnabled {
+			l3Deadline := time.Now().Add(maxProxyL3WallBudget)
+			l3Ctx, l3Cancel = context.WithCancel(ctx)
+			defer l3Cancel()
+			go func() {
+				timer := time.NewTimer(time.Until(l3Deadline))
+				defer timer.Stop()
+				select {
+				case <-l3Ctx.Done():
+				case <-timer.C:
+					l3BudgetHit.Store(true)
+					l3Cancel()
+				}
+			}()
+		}
+		speedCanceled := runNSBSpeedWorkers(l3Ctx, nsbResults, speedTest, speedLimit, speedMin, lossMax, func(tested, qualified int) {
 			reportNSBProgress(session, "speed", min(qualified, speedLimit), speedLimit, "测速中")
 		}, func(idx int, speedErr string) {
 			res := &nsbResults[idx]
@@ -893,20 +928,39 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 				failMutex.Unlock()
 			}
 		}, func(idx int) (float64, string) {
+			if proxyEnabled {
+				yieldForFaultPriority(l3Ctx, 12*time.Second)
+				if l3Ctx.Err() != nil {
+					return 0, "测速时间预算已到"
+				}
+				release := acquireProxyLease("nsb-scan", 70*time.Second)
+				dlStart := time.Now()
+				defer func() {
+					recordProxyTransferWindow("nsb-scan", dlStart, time.Now())
+					release()
+				}()
+			}
 			if candidates := proxyAlternatives[nsbResults[idx].ipAddr]; len(candidates) > 0 {
-				chosen, speed, speedErr := runProxySpeedAlternatives(ctx, candidates, speedMin, func(candidate iptestResult) (float64, string) {
-					return runNSBDownloadSpeed(ctx, candidate.ipAddr, candidate.port, enableTLS, speedURL, speedMin)
+				chosen, speed, speedErr := runProxySpeedAlternatives(l3Ctx, candidates, speedMin, func(candidate iptestResult) (float64, string) {
+					return runNSBDownloadSpeed(l3Ctx, candidate.ipAddr, candidate.port, enableTLS, speedURL, speedMin)
 				})
 				nsbResults[idx] = chosen
 				return speed, speedErr
 			}
 			res := &nsbResults[idx]
-			return runNSBDownloadSpeed(ctx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
+			return runNSBDownloadSpeed(l3Ctx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
 		})
-		if speedCanceled {
+		if speedCanceled && !l3BudgetHit.Load() {
 			wasCanceled = true
 		}
+		if l3BudgetHit.Load() {
+			funnel.L3BudgetStopped = true
+			session.sendWSMessage("log", "真实代理测速达到窗口时间预算上限，整理当前合格节点以确保延迟复测不跨窗冲突")
+		}
 		for i := range nsbResults {
+			if nsbResults[i].speedTested {
+				funnel.L3Tested++
+			}
 			if nsbResults[i].speedTested && nsbResults[i].speedText == "" {
 				nsbResults[i].speedText = fmt.Sprintf("%.2fMB/s", nsbResults[i].downloadSpeed/1024)
 			}
@@ -915,6 +969,8 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 				qualifiedCount++
 			}
 		}
+		funnel.L3Qualified = qualifiedCount
+		funnel.L3Failed = max(0, funnel.L3Tested-funnel.L3Qualified)
 		sortNSBResults(nsbResults, speedTest)
 		if qualifiedCount == 0 {
 			completionStatus = "failed"
@@ -931,6 +987,7 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 		completionMessage = "任务已手动终止，已整理当前可用结果"
 	}
 
+	latestProxyFunnel.Store(funnel)
 	includeWS := wsProbe.Enabled
 	if err := writeNSBCSV(outFile, nsbResults, speedTest, compact, scanMode, includeWS); err != nil {
 		session.sendWSMessage("error", "导出 CSV 失败: "+err.Error())

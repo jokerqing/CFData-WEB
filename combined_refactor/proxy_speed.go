@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ const sustainedURL = "https://dl.google.com/android/repository/android-ndk-r27c-
 const proxySpeedBytes int64 = 50_000_000
 const proxySpeedRounds = 3
 const proxySpeedMinimumMbps = 20.0
+const maxProxyL3WallBudget = 16 * time.Minute
 
 type proxySpeedConfig struct {
 	Enabled bool   `json:"enabled"`
@@ -44,14 +46,33 @@ type proxySpeedRound struct {
 }
 type proxySpeedProof struct {
 	Endpoint              string            `json:"endpoint"`
+	StartedAt             int64             `json:"startedAt,omitempty"`
 	CheckedAt             int64             `json:"checkedAt"`
 	MinimumMbps           float64           `json:"minimumMbps"`
 	Rows                  []proxySpeedRound `json:"rows"`
 	WSAverageMilliseconds float64           `json:"wsAverageMilliseconds,omitempty"`
 	WSAttempts            int               `json:"wsAttempts,omitempty"`
+	DC                    string            `json:"dc,omitempty"`
+	Country               string            `json:"country,omitempty"`
+}
+
+type proxyFunnelStats struct {
+	InputParsed     int  `json:"inputParsed"`
+	L1Passed        int  `json:"l1Passed"`
+	L1Truncated     int  `json:"l1Truncated"`
+	WSProbed        int  `json:"wsProbed"`
+	WSPassed        int  `json:"wsPassed"`
+	WSRejected      int  `json:"wsRejected"`
+	DistinctIPs     int  `json:"distinctIPs"`
+	AltPortsMerged  int  `json:"altPortsMerged"`
+	L3Tested        int  `json:"l3Tested"`
+	L3Qualified     int  `json:"l3Qualified"`
+	L3Failed        int  `json:"l3Failed"`
+	L3BudgetStopped bool `json:"l3BudgetStopped,omitempty"`
 }
 
 var proxySpeedProofs sync.Map
+var latestProxyFunnel atomic.Value
 
 func proxySpeedDir() string { p, _ := os.Executable(); return filepath.Dir(p) }
 func loadProxySpeedConfig() (proxySpeedConfig, bool, error) {
@@ -117,7 +138,11 @@ func downloadProxyRange(ctx context.Context, client *http.Client, target string,
 		req = req.WithContext(roundCtx)
 	}
 	var first atomic.Int64
-	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first.CompareAndSwap(0, time.Since(start).Nanoseconds()) }}
+	// Record >= 1ns strictly when GotFirstResponseByte fires so sub-tick loopback
+	// responses never report 0s TTFB while failed connections still remain 0.
+	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() {
+		first.CompareAndSwap(0, max(int64(1), time.Since(start).Nanoseconds()))
+	}}
 	response, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	row.Seconds = time.Since(start).Seconds()
 	row.ttfb = float64(first.Load()) / 1e9
@@ -249,7 +274,11 @@ func runProxyDownloads(ctx context.Context, ip string, port int, target string, 
 		*short = row
 		return 0, "", true
 	}
-	proof := proxySpeedProof{Endpoint: net.JoinHostPort(ip, strconv.Itoa(port)), MinimumMbps: 1e9}
+	proof := proxySpeedProof{
+		Endpoint:    net.JoinHostPort(ip, strconv.Itoa(port)),
+		StartedAt:   time.Now().Unix(),
+		MinimumMbps: 1e9,
+	}
 	for i := 0; i < proxySpeedRounds; i++ {
 		row, e := downloadProxySpeedRound(ctx, client, target, minimumMbps)
 		if e != nil {
@@ -261,29 +290,12 @@ func runProxyDownloads(ctx context.Context, ip string, port int, target string, 
 		proof.Rows = append(proof.Rows, row)
 		proof.MinimumMbps = min(proof.MinimumMbps, row.Mbps)
 	}
-	proof.CheckedAt = time.Now().Unix()
+	proof.CheckedAt = max(proof.StartedAt, time.Now().Unix())
 	proxySpeedProofs.Store(proof.Endpoint, proof)
 	return proof.MinimumMbps * 1e6 / 8 / 1024 / 1024, "", true
 }
 
-// Only a completed scheduled run can replace this authoritative manifest.
-// Intermediate scan files and old measurements cannot be consumed by HAProxy.
-func publishProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.Time) error {
-	_, enabled, err := loadProxySpeedConfig()
-	if !enabled {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !strings.HasPrefix(filepath.Base(cfg.outFile), "scheduled-nsb-results.") {
-		return nil
-	}
-	return writeProxySpeedManifest(cfg, rows, started, filepath.Join(proxySpeedDir(), "cfdata-proxy-quality.json"))
-}
-
-// The search target stays independent of the minimum safe publication size.
-func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.Time, path string) error {
+func collectProxySpeedProofs(cfg *cliConfig, rows []cliResultRow, started time.Time) ([]proxySpeedProof, float64) {
 	proofs := []proxySpeedProof{}
 	requiredMbps := max(proxySpeedMinimumMbps, cfg.nsbSpeedMin*8*1024*1024/1e6)
 	for _, row := range rows {
@@ -304,17 +316,66 @@ func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.T
 			proof.WSAverageMilliseconds = latency
 			proof.WSAttempts = cfg.wsProbe.Attempts
 		}
+		proof.DC = strings.ToUpper(strings.TrimSpace(row["dc"]))
+		proof.Country = strings.ToUpper(strings.TrimSpace(firstNonEmpty(row["loc"], row["dcCountry"])))
 		proofs = append(proofs, proof)
 	}
+	return proofs, requiredMbps
+}
+
+func shouldPublishProxySpeedManifest(cfg *cliConfig) (bool, error) {
+	_, enabled, err := loadProxySpeedConfig()
+	if !enabled {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !strings.HasPrefix(filepath.Base(cfg.outFile), "scheduled-nsb-results.") {
+		return false, nil
+	}
+	return true, nil
+}
+
+// Only a completed scheduled run can replace this authoritative manifest.
+// Intermediate scan files and old measurements cannot be consumed by HAProxy.
+func publishProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.Time) error {
+	ok, err := shouldPublishProxySpeedManifest(cfg)
+	if err != nil || !ok {
+		return err
+	}
+	return writeProxySpeedManifest(cfg, rows, started, filepath.Join(proxySpeedDir(), "cfdata-proxy-quality.json"))
+}
+
+// The search target stays independent of the minimum safe publication size.
+func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.Time, path string) error {
+	proofs, requiredMbps := collectProxySpeedProofs(cfg, rows, started)
 	const minimumNodes = 3
 	if len(proofs) < minimumNodes {
 		return fmt.Errorf("真实代理测速合格节点少于最低发布数量 %d 个，保留上次发布结果", minimumNodes)
 	}
-	sourceIP := strings.TrimSpace(os.Getenv("CFDATA_SOURCE_IP"))
-	if sourceIP != "" && net.ParseIP(sourceIP).To4() == nil {
-		return errors.New("CFDATA_SOURCE_IP must be an IPv4 address")
+	sourceIP, err := detectMeasurementSourceIPv4()
+	if err != nil {
+		return err
 	}
-	data, err := json.MarshalIndent(map[string]any{"schema": 3, "producer": "CFData-WEB", "sourceIP": sourceIP, "generatedAt": time.Now().Unix(), "speedURL": cfg.speedURL, "thresholdMbps": requiredMbps, "wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS, "bytesPerRound": proxySpeedBytes, "rounds": proxySpeedRounds, "nodes": proofs}, "", "  ")
+	doc := map[string]any{
+		"schema":         3,
+		"producer":       "CFData-WEB",
+		"sourceIP":       sourceIP,
+		"generatedAt":    time.Now().Unix(),
+		"speedURL":       cfg.speedURL,
+		"thresholdMbps":  requiredMbps,
+		"wsMaxLatencyMs": cfg.wsProbe.MaxLatencyMS,
+		"bytesPerRound":  proxySpeedBytes,
+		"rounds":         proxySpeedRounds,
+		"nodes":          proofs,
+	}
+	if rawFunnel := latestProxyFunnel.Load(); rawFunnel != nil {
+		if f, ok := rawFunnel.(proxyFunnelStats); ok && f.InputParsed > 0 {
+			doc["funnel"] = f
+		}
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -334,6 +395,36 @@ func writeProxySpeedManifest(cfg *cliConfig, rows []cliResultRow, started time.T
 		return closeErr
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+func detectMeasurementSourceIPv4() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("CFDATA_SOURCE_IP")); raw != "" {
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.To4() == nil {
+			return "", errors.New("CFDATA_SOURCE_IP must be an IPv4 address")
+		}
+		return ip.To4().String(), nil
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "", nil
+	}
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil && !ip4.IsLinkLocalUnicast() {
+			return ip4.String(), nil
+		}
+	}
+	return "", nil
 }
 
 // Count distinct public IPv4 addresses, rather than multiple ports of one IP.
@@ -365,6 +456,423 @@ func groupProxySpeedCandidates(results []iptestResult) ([]iptestResult, map[stri
 		groups[address] = append(groups[address], result)
 	}
 	return selected, groups
+}
+
+var cfOfficialIPv4Nets = func() []*net.IPNet {
+	cidrs := []string{
+		"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+		"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+		"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+		"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, network, err := net.ParseCIDR(c); err == nil {
+			out = append(out, network)
+		}
+	}
+	return out
+}()
+
+func isCFOfficialIPv4(ipStr string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	for _, network := range cfOfficialIPv4Nets {
+		if network.Contains(ip4) {
+			return true
+		}
+	}
+	return false
+}
+
+func ipv4Slash24(ipStr string) string {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return ipStr
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("%d.%d.%d.0/24", ip4[0], ip4[1], ip4[2])
+	}
+	return ipStr
+}
+
+// Preserve regional diversity (especially higher-L1-RTT HKG official & RP nodes)
+// BEFORE applying the L1 resultLimit (2000) truncation so WS/L3 never starves HKG.
+func capNSBScanResultsPreservingRegions(results []iptestResult, limit int) []iptestResult {
+	sortNSBResults(results, 0)
+	if limit <= 0 || len(results) <= limit {
+		return results
+	}
+	apacOther := map[string]bool{"SIN": true, "TPE": true, "KHH": true, "MFM": true, "ICN": true}
+	jpColos := map[string]bool{"NRT": true, "KIX": true, "FUK": true, "OKA": true}
+	usColos := map[string]bool{"LAX": true, "SJC": true, "SEA": true, "SAN": true, "OAK": true, "PDX": true}
+
+	type indexed struct {
+		idx int
+		res iptestResult
+	}
+	var hkgOff, hkgRP, apacPool, jpPool, usPool []indexed
+	for i, r := range results {
+		dc := strings.ToUpper(strings.TrimSpace(r.dataCenter))
+		it := indexed{idx: i, res: r}
+		switch {
+		case dc == "HKG" && isCFOfficialIPv4(r.ipAddr):
+			hkgOff = append(hkgOff, it)
+		case dc == "HKG":
+			hkgRP = append(hkgRP, it)
+		case apacOther[dc]:
+			apacPool = append(apacPool, it)
+		case jpColos[dc]:
+			jpPool = append(jpPool, it)
+		case usColos[dc]:
+			usPool = append(usPool, it)
+		}
+	}
+
+	picked := make([]bool, len(results))
+	kept := make([]iptestResult, 0, limit)
+	take := func(items []indexed, quota int) {
+		if quota <= 0 || len(kept) >= limit {
+			return
+		}
+		usedNets := map[string]bool{}
+		count := 0
+		for _, distinct := range []bool{true, false} {
+			for _, it := range items {
+				if count >= quota || len(kept) >= limit {
+					return
+				}
+				if picked[it.idx] {
+					continue
+				}
+				net24 := ipv4Slash24(it.res.ipAddr)
+				if distinct && usedNets[net24] {
+					continue
+				}
+				picked[it.idx] = true
+				usedNets[net24] = true
+				kept = append(kept, it.res)
+				count++
+			}
+		}
+	}
+
+	take(hkgOff, min(80, limit/8))
+	take(hkgRP, min(80, limit/8))
+	take(apacPool, min(60, limit/10))
+	take(jpPool, min(120, limit/6))
+	take(usPool, min(60, limit/10))
+
+	for i, r := range results {
+		if len(kept) >= limit {
+			break
+		}
+		if !picked[i] {
+			kept = append(kept, r)
+		}
+	}
+	sortNSBResults(kept, 0)
+	return kept
+}
+
+func proxyLeaseDir() string {
+	if env := strings.TrimSpace(os.Getenv("CFDATA_LEASE_DIR")); env != "" {
+		return env
+	}
+	return filepath.Join(proxySpeedDir(), ".cfdata-leases")
+}
+
+func writeAtomicLeaseJSON(path string, payload any) {
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0755) != nil {
+		return
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".lease-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	if ce := tmp.Close(); err == nil {
+		err = ce
+	}
+	if err != nil {
+		return
+	}
+	_ = os.Chmod(name, 0644)
+	_ = os.Rename(name, path)
+}
+
+func proxyLeaseActive(role string, now float64) bool {
+	data, err := os.ReadFile(filepath.Join(proxyLeaseDir(), role+".json"))
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		StartedAt float64 `json:"startedAt"`
+		ExpiresAt float64 `json:"expiresAt"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return false
+	}
+	return doc.StartedAt <= now+2 && doc.ExpiresAt > now
+}
+
+func proxyFaultPriorityRequested(now float64) bool {
+	data, err := os.ReadFile(filepath.Join(proxyLeaseDir(), "fault-priority.json"))
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		ExpiresAt float64 `json:"expiresAt"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return false
+	}
+	return doc.ExpiresAt > now
+}
+
+func proxyIsBusyFor(role string) bool {
+	now := float64(time.Now().UnixNano()) / 1e9
+	if role != "fault-check" && proxyFaultPriorityRequested(now) {
+		return true
+	}
+	var conflicts []string
+	switch role {
+	case "hk-watch":
+		conflicts = []string{"fault-check", "retest", "nsb-scan"}
+	case "retest":
+		conflicts = []string{"fault-check", "nsb-scan", "hk-watch"}
+	case "nsb-scan":
+		conflicts = []string{"fault-check"}
+	}
+	for _, other := range conflicts {
+		if proxyLeaseActive(other, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func acquireProxyLease(role string, ttl time.Duration) func() {
+	now := float64(time.Now().UnixNano()) / 1e9
+	token := fmt.Sprintf("%d-%.6f", os.Getpid(), now)
+	path := filepath.Join(proxyLeaseDir(), role+".json")
+	writeAtomicLeaseJSON(path, map[string]any{
+		"role":      role,
+		"token":     token,
+		"startedAt": now,
+		"expiresAt": now + ttl.Seconds(),
+	})
+	return func() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		var cur struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(data, &cur) == nil && cur.Token == token {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+func yieldForFaultPriority(ctx context.Context, maxWait time.Duration) {
+	deadline := time.Now().Add(maxWait)
+	for time.Now().Before(deadline) {
+		now := float64(time.Now().UnixNano()) / 1e9
+		if !proxyFaultPriorityRequested(now) && !proxyLeaseActive("fault-check", now) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type proxyTransferWindow struct {
+	Role  string  `json:"role"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+func recordProxyTransferWindow(role string, start, end time.Time) {
+	s := float64(start.UnixNano()) / 1e9
+	e := float64(end.UnixNano()) / 1e9
+	if e < s {
+		e = s
+	}
+	path := filepath.Join(proxyLeaseDir(), "recent-windows.json")
+	var doc struct {
+		Windows []proxyTransferWindow `json:"windows"`
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	cutoff := e - 7200
+	kept := make([]proxyTransferWindow, 0, len(doc.Windows)+1)
+	for _, w := range doc.Windows {
+		if w.End >= cutoff {
+			kept = append(kept, w)
+		}
+	}
+	kept = append(kept, proxyTransferWindow{Role: role, Start: s, End: e})
+	if len(kept) > 96 {
+		kept = kept[len(kept)-96:]
+	}
+	writeAtomicLeaseJSON(path, map[string]any{"windows": kept})
+}
+
+func proxyWindowOverlapped(role string, start, end time.Time) bool {
+	raw, err := os.ReadFile(filepath.Join(proxyLeaseDir(), "recent-windows.json"))
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		Windows []proxyTransferWindow `json:"windows"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	s := float64(start.UnixNano()) / 1e9
+	e := float64(end.UnixNano()) / 1e9
+	conflicts := map[string]bool{}
+	switch role {
+	case "hk-watch":
+		conflicts["fault-check"], conflicts["retest"], conflicts["nsb-scan"] = true, true, true
+	case "retest":
+		conflicts["fault-check"], conflicts["nsb-scan"], conflicts["hk-watch"] = true, true, true
+	default:
+		conflicts["fault-check"] = true
+	}
+	for _, w := range doc.Windows {
+		if conflicts[w.Role] && w.Start <= e && w.End >= s && min(w.End, e)-max(w.Start, s) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Prevent L1 edge-latency early stop from starving high-throughput HKG/APAC candidates.
+// Preserves all candidates; only moves a diverse /24 front-queue ahead of bulk scan order.
+func prioritizeProxySpeedCandidates(results []iptestResult) []iptestResult {
+	if len(results) <= 1 {
+		return results
+	}
+	hasColo := false
+	for i := range results {
+		if strings.TrimSpace(results[i].dataCenter) != "" {
+			hasColo = true
+			break
+		}
+	}
+	if !hasColo {
+		return results
+	}
+
+	const primaryWSCeiling = 1050 * time.Millisecond
+	apacOther := map[string]bool{"SIN": true, "TPE": true, "KHH": true, "MFM": true, "ICN": true}
+	jpColos := map[string]bool{"NRT": true, "KIX": true, "FUK": true, "OKA": true}
+	usWestColos := map[string]bool{"LAX": true, "SJC": true, "SEA": true, "SAN": true, "OAK": true, "PDX": true}
+
+	type indexed struct {
+		idx int
+		res iptestResult
+	}
+	var hkgRP, hkgOff, apacAlt, jpPool, usPool []indexed
+	for i, r := range results {
+		dc := strings.ToUpper(strings.TrimSpace(r.dataCenter))
+		item := indexed{idx: i, res: r}
+		switch {
+		case dc == "HKG" && !isCFOfficialIPv4(r.ipAddr):
+			hkgRP = append(hkgRP, item)
+		case dc == "HKG":
+			hkgOff = append(hkgOff, item)
+		case apacOther[dc]:
+			apacAlt = append(apacAlt, item)
+		case jpColos[dc]:
+			jpPool = append(jpPool, item)
+		case usWestColos[dc]:
+			usPool = append(usPool, item)
+		}
+	}
+
+	sortBucket := func(items []indexed) {
+		sort.SliceStable(items, func(i, j int) bool {
+			ai, aj := items[i].res, items[j].res
+			if ai.lossRate != aj.lossRate {
+				return ai.lossRate < aj.lossRate
+			}
+			wi, wj := ai.wsDuration, aj.wsDuration
+			if wi > 0 && wj > 0 {
+				overI := wi > primaryWSCeiling
+				overJ := wj > primaryWSCeiling
+				if overI != overJ {
+					return !overI
+				}
+				if wi != wj {
+					return wi < wj
+				}
+			}
+			return ai.tcpDuration < aj.tcpDuration
+		})
+	}
+	for _, b := range [][]indexed{hkgRP, hkgOff, apacAlt, jpPool, usPool} {
+		sortBucket(b)
+	}
+
+	pickedIdx := make([]bool, len(results))
+	usedNets := map[string]bool{}
+	front := make([]iptestResult, 0, len(results))
+
+	takeDistinct := func(items []indexed, quota int) {
+		count := 0
+		for _, it := range items {
+			if count >= quota {
+				break
+			}
+			if pickedIdx[it.idx] {
+				continue
+			}
+			subnet := ipv4Slash24(it.res.ipAddr)
+			if usedNets[subnet] {
+				continue
+			}
+			pickedIdx[it.idx] = true
+			usedNets[subnet] = true
+			front = append(front, it.res)
+			count++
+		}
+	}
+
+	takeDistinct(hkgRP, 5)
+	takeDistinct(hkgOff, 7)
+	takeDistinct(apacAlt, 3)
+	takeDistinct(jpPool, 5)
+	takeDistinct(usPool, 2)
+
+	for i, r := range results {
+		if !pickedIdx[i] {
+			front = append(front, r)
+		}
+	}
+	return front
 }
 
 // The caller reports only the selected successful endpoint for each IP.
@@ -439,5 +947,8 @@ func runProbe(input io.Reader, output io.Writer, size int64, trial bool) bool {
 	if row.failure != "" {
 		row = proxySpeedRound{}
 	}
-	return json.NewEncoder(output).Encode(row) == nil
+	return json.NewEncoder(output).Encode(struct {
+		proxySpeedRound
+		TTFB float64 `json:"ttfb,omitempty"`
+	}{row, row.ttfb}) == nil
 }
