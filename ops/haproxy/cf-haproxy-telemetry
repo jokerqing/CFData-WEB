@@ -3,6 +3,7 @@
 import csv
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import time
 
 DIR = Path('/var/lib/cf-haproxy')
 OUT_FILE = DIR / 'client-telemetry.json'
+EVENTS_FILE = DIR / 'telemetry-events.jsonl'
 STATUS_FILE = DIR / 'status.json'
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
 LOCK_FILE = Path('/run/lock/cf-haproxy-telemetry.lock')
@@ -26,21 +28,36 @@ BACKEND = 'cloudflare_nodes'
 LOCAL = timezone(timedelta(hours=8))
 
 POLL_INTERVAL = 2.0
+JOURNAL_POLL_SEC = 10.0
 ACTIVE_MIN_MBPS = 10.0
 AGGREGATE_MIN_MBPS = 1.0
 TRANSFER_FLOOR_MBPS = 0.5
 ACTIVE_SLOT_MIN_BYTES = 125_000  # ~0.5 Mbps over 2s poll; ignores idle keepalive bytes
 BURST_MIN_BYTES = 10_000_000
+SHORT_COHORT_MAX_MS = 60_000
+HIGH_DENSITY_MIN_BYTES = 25_000_000
 MAX_POLL_DT_SEC = 15.0
 MAX_SAMPLES_PER_BUCKET = 3600
+ROLLING_EVENTS_SEC = 86400.0
+MAX_EVENTS_BYTES = 1_850_000
+TARGET_COMPACT_BYTES = 1_680_000
+COMPACT_CHECK_SEC = 180.0
 KEEP_DAYS = 14
 
 SESS_RE = re.compile(
-    r'cf_sess\s+bytes_out=(\d+)\s+bytes_in=(\d+)\s+dur_ms=(-?\d+)'
+    r'\bcf_sess\s+bytes_out=(-?\d+)\s+bytes_in=(-?\d+)\s+dur_ms=(-?\d+)'
     r'\s+conn_ms=(-?\d+)\s+wait_ms=(-?\d+)\s+srv=([^\s/]+)/([^\s]+)'
-    r'\s+term=([A-Za-z-]{1,4})\s+act=[^\s]+\s+retries=(\d+)'
+    r'\s+term=([A-Za-z-]{2,4})\s+act=(\d+/\d+/\d+/\d+)\s+retries=(\+?-?\d+)(?:\s|$)'
 )
+CF_SESS_MARKER_RE = re.compile(r'\bcf_sess\b')
+RELOAD_NOTICE_RE = re.compile(r':\s*Reloading HAProxy\b')
+NEW_WORKER_RE = re.compile(r':\s*New worker \((\d+)\) forked\b')
+FORMER_WORKER_EXIT_RE = re.compile(r':\s*Former worker \((\d+)\) exited with code (\d+)\b')
 BBR_RATE_RE = re.compile(r'\bdelivery_rate\s+(\d+)(K|M|G)?bps\b')
+
+TIMEOUT_TERMS = ('cD', 'sD', 'cH', 'sH', 'sC', 'cR', 'cC', 'sQ')
+SERVER_ABORT_TERMS = ('SD', 'SH', 'SC', 'SR')
+CLIENT_ABORT_TERMS = ('CD', 'CH', 'CR', 'CC')
 
 LIMITATIONS = {
     'backendAggregateActive': (
@@ -51,8 +68,18 @@ LIMITATIONS = {
     ),
     'singleConnectionSessions': (
         'Authoritative per-connection closed TCP session rates from HAProxy cf_sess logs (bytes_out / transfer_time); '
-        'immune to kernel splice-auto counter batching, though excludes unclosed in-flight tunnels and can be '
-        'diluted by long-lived WebSocket idle intervals.'
+        'immune to kernel splice-auto counter batching, though excludes unclosed in-flight tunnels and TCP mode '
+        'cannot observe application-layer idle intervals inside encrypted TLS tunnels (see largeSessionCohorts).'
+    ),
+    'largeSessionCohorts': (
+        'All closed sessions >= 10 MB are preserved in all10MB and partitioned into <=60s & >=25MB, '
+        '<=60s & 10..<25MB, and >60s cohorts; TCP mode cannot confirm TLS-internal application idle time, '
+        'and backendAggregateActive is reported separately.'
+    ),
+    'reloadCorrelation': (
+        'All closed connections grouped by whether at least one HAProxy reload occurred within [accept_ts, close_ts]; '
+        'denominators are all closed connections in each group. Observational correlation only: longer-duration and '
+        'higher-volume connections have higher probability of spanning a reload (length-biased sampling).'
     ),
     'singleTransferEpisodes10MB': (
         'Contiguous single-connection (activeConns <= 1) transfer episodes at >= 0.5 Mbps totaling >= 10 MB, '
@@ -65,6 +92,12 @@ LIMITATIONS = {
         'proxy hop is on the same host/bridge and is diagnostic-only.'
     ),
 }
+
+
+def anon_gen(source_gen: int | None) -> str:
+    if not source_gen or int(source_gen) <= 0:
+        return 'G-00000000'
+    return 'G-' + hashlib.sha256(f'cfdata-gen:{int(source_gen)}'.encode()).hexdigest()[:8]
 
 
 def is_peak(ts: float) -> bool:
@@ -206,28 +239,154 @@ def sample_bbr_mbps(_endpoints: set[str] | None = None) -> float | None:
         return None
 
 
-def parse_cf_sess_line(line: str) -> dict | None:
+def _categorize_cf_sess_parse_failure(line: str) -> str:
+    idx = line.find('cf_sess')
+    tail = line[idx:] if idx >= 0 else line
+    m_ret = re.search(r'\bretries=([^\s]+)', tail)
+    if m_ret is None:
+        return 'missing_or_truncated_fields'
+    if not re.fullmatch(r'\+?-?\d+', m_ret.group(1)):
+        return 'malformed_retries'
+    for field in ('bytes_out', 'bytes_in', 'dur_ms', 'conn_ms', 'wait_ms'):
+        mf = re.search(rf'\b{field}=([^\s]+)', tail)
+        if mf is None:
+            return 'missing_or_truncated_fields'
+        if not re.fullmatch(r'-?\d+', mf.group(1)):
+            return 'malformed_numeric_field'
+    for field, pat in (('srv', r'[^\s/]+/[^\s]+'), ('term', r'[A-Za-z-]{2,4}'), ('act', r'\d+/\d+/\d+/\d+')):
+        mf = re.search(rf'\b{field}=([^\s]+)', tail)
+        if mf is None:
+            return 'missing_or_truncated_fields'
+        if not re.fullmatch(pat, mf.group(1)):
+            return f'malformed_{field}'
+    return 'unrecognized_cf_sess_layout'
+
+
+def parse_cf_sess_detailed(line: str) -> tuple[dict | None, str | None]:
+    """Parse one HAProxy cf_sess log line, returning (parsed_dict, failure_or_skip_reason).
+    Compatible with HAProxy redispatch '+1', '+2' retries and negative pre-connect timers (-1)."""
+    if not isinstance(line, str) or not CF_SESS_MARKER_RE.search(line):
+        return None, None
     m = SESS_RE.search(line)
     if not m:
-        return None
-    b_out, b_in, dur_ms, conn_ms, wait_ms, bk, srv, term, retries = m.groups()
-    if bk != BACKEND:
-        return None
+        return None, _categorize_cf_sess_parse_failure(line)
+    b_out, b_in, dur_ms, conn_ms, wait_ms, bk, srv, term, act_str, retries_raw = m.groups()
     bytes_out = int(b_out)
+    bytes_in = int(b_in)
     dur = int(dur_ms)
-    xfer_ms = max(1, dur - max(0, int(conn_ms)) - max(0, int(wait_ms)))
+    conn_i = int(conn_ms)
+    wait_i = int(wait_ms)
+    if bytes_out < 0 or bytes_in < 0 or dur < 0:
+        return None, 'negative_bytes_or_duration'
+    if bk != BACKEND:
+        return None, 'other_backend_skipped'
+    redispatched = retries_raw.startswith('+')
+    retries_signed = int(retries_raw[1:]) if redispatched else int(retries_raw)
+    if retries_signed < -1:
+        return None, 'malformed_retries'
+    retries_count = max(0, retries_signed)
+    xfer_ms = max(1, dur - max(0, conn_i) - max(0, wait_i))
     mbps = round(bytes_out * 8.0 / 1e6 / (xfer_ms / 1000.0), 2) if bytes_out > 0 and dur > 0 else 0.0
+    full_mbps = round(bytes_out * 8.0 / 1e6 / (max(1, dur) / 1000.0), 2) if bytes_out > 0 and dur > 0 else 0.0
     return {
         'bytesOut': bytes_out,
-        'bytesIn': int(b_in),
+        'bytesIn': bytes_in,
         'durMs': dur,
+        'connMs': conn_i,
+        'waitMs': wait_i,
         'xferMs': xfer_ms,
         'idleOrSetupMs': max(0, dur - xfer_ms),
         'srv': srv,
         'term': term,
-        'retries': int(retries),
+        'act': act_str,
+        'retries': retries_count,
+        'retriesRaw': retries_raw,
+        'redispatched': redispatched,
         'mbps': mbps,
+        'fullDurMbps': full_mbps,
+    }, None
+
+
+def parse_cf_sess_line(line: str) -> dict | None:
+    parsed, reason = parse_cf_sess_detailed(line)
+    return parsed if reason is None else None
+
+
+def classify_large_cohort(bytes_out: int, dur_ms: int) -> str | None:
+    if bytes_out < BURST_MIN_BYTES:
+        return None
+    if dur_ms <= SHORT_COHORT_MAX_MS:
+        return 'short60sAtLeast25MB' if bytes_out >= HIGH_DENSITY_MIN_BYTES else 'short60s10To25MB'
+    return 'longOver60s10MB'
+
+
+def empty_parse_audit() -> dict:
+    return {
+        'rawEventsTotal': 0,
+        'rawCfSessEventsTotal': 0,
+        'parsedSessOk': 0,
+        'dedupSkippedSessions': 0,
+        'parsedLifecycleOk': 0,
+        'nonSessionInfoLines': 0,
+        'otherBackendSkipped': 0,
+        'parseFailedCount': 0,
+        'parseFailReasons': {},
+        'retriedSessions': 0,
+        'redispatchedSessions': 0,
+        'scTimeoutSessions': 0,
     }
+
+
+def _bump_reason(reasons: dict, key: str, delta: int = 1) -> None:
+    reasons[key] = int(reasons.get(key, 0)) + delta
+
+
+def parse_journal_json_entry(raw_line: str) -> dict | None:
+    raw_s = raw_line.strip() if isinstance(raw_line, str) else ''
+    if not raw_s:
+        return None
+    if not raw_s.startswith('{'):
+        return {'kind': 'parse_error', 'reason': 'invalid_journal_json', 'ts': 0.0, 'cursor': '', 'id': ''}
+    try:
+        obj = json.loads(raw_s)
+    except Exception:
+        return {'kind': 'parse_error', 'reason': 'invalid_journal_json', 'ts': 0.0, 'cursor': '', 'id': ''}
+    msg = obj.get('MESSAGE')
+    if not isinstance(msg, str) or not msg:
+        return {'kind': 'parse_error', 'reason': 'missing_journal_message', 'ts': 0.0, 'cursor': '', 'id': ''}
+    try:
+        ts = int(obj.get('__REALTIME_TIMESTAMP') or 0) / 1e6
+    except (TypeError, ValueError):
+        return {'kind': 'parse_error', 'reason': 'invalid_journal_timestamp', 'ts': 0.0, 'cursor': '', 'id': ''}
+    if ts <= 0:
+        return {'kind': 'parse_error', 'reason': 'invalid_journal_timestamp', 'ts': 0.0, 'cursor': '', 'id': ''}
+    cursor = str(obj.get('__CURSOR') or '')
+    pid = str(obj.get('_PID') or '')
+    dedup_src = cursor if cursor else f'{ts:.6f}:{pid}:{msg}'
+    dedup_id = hashlib.sha1(dedup_src.encode('utf-8', 'replace')).hexdigest()[:16]
+
+    if RELOAD_NOTICE_RE.search(msg):
+        return {'kind': 'reload_start', 'ts': round(ts, 3), 'pid': pid, 'cursor': cursor, 'id': dedup_id}
+    m_new = NEW_WORKER_RE.search(msg)
+    if m_new:
+        return {'kind': 'new_worker', 'ts': round(ts, 3), 'workerPid': m_new.group(1), 'cursor': cursor, 'id': dedup_id}
+    m_exit = FORMER_WORKER_EXIT_RE.search(msg)
+    if m_exit:
+        return {
+            'kind': 'former_exit', 'ts': round(ts, 3), 'workerPid': m_exit.group(1),
+            'exitCode': int(m_exit.group(2)), 'cursor': cursor, 'id': dedup_id,
+        }
+    sess, fail_reason = parse_cf_sess_detailed(msg)
+    if sess is not None:
+        close_ts = round(ts, 3)
+        accept_ts = round(close_ts - max(0, sess['durMs']) / 1000.0, 3)
+        sess.update({'acceptTs': accept_ts, 'closeTs': close_ts, 'workerPid': pid, 'id': dedup_id})
+        return {'kind': 'sess', 'ts': close_ts, 'cursor': cursor, 'id': dedup_id, 'sess': sess}
+    if fail_reason == 'other_backend_skipped':
+        return {'kind': 'other_backend', 'ts': round(ts, 3), 'cursor': cursor, 'id': dedup_id}
+    if fail_reason is not None:
+        return {'kind': 'sess_parse_error', 'reason': fail_reason, 'ts': round(ts, 3), 'cursor': cursor, 'id': dedup_id}
+    return {'kind': 'other', 'ts': round(ts, 3), 'cursor': cursor, 'id': dedup_id}
 
 
 def quantile(sorted_vals: list[float], q: float) -> float | None:
@@ -269,6 +428,75 @@ def empty_quality() -> dict:
     }
 
 
+def empty_reload_group() -> dict:
+    return {
+        'totalClosed': 0,
+        'sdCount': 0,
+        'serverAbortCount': 0,
+        'timeoutCount': 0,
+        'scTimeoutCount': 0,
+        'clientAbortCount': 0,
+        'normalCount': 0,
+        'retriedCount': 0,
+        'redispatchedCount': 0,
+        'large10MBCount': 0,
+        'totalBytesOut': 0,
+        'durationSecSum': 0.0,
+        'durationSecSamples': [],
+        'bytesOutKBSamples': [],
+        'terminations': {},
+    }
+
+
+def render_reload_group(raw_g: dict) -> dict:
+    total = int(raw_g.get('totalClosed', 0))
+    sd = int(raw_g.get('sdCount', 0))
+    srv_ab = int(raw_g.get('serverAbortCount', 0))
+    to_cnt = int(raw_g.get('timeoutCount', 0))
+    sc_cnt = int(raw_g.get('scTimeoutCount', 0))
+    cli_ab = int(raw_g.get('clientAbortCount', 0))
+    norm = int(raw_g.get('normalCount', 0))
+    retried = int(raw_g.get('retriedCount', 0))
+    redisp = int(raw_g.get('redispatchedCount', 0))
+    dur_xs = sorted(float(x) for x in raw_g.get('durationSecSamples', []))
+    kb_xs = sorted(float(x) for x in raw_g.get('bytesOutKBSamples', []))
+    return {
+        'denominatorAllClosed': total,
+        'sdCount': sd,
+        'sdRatePct': round(sd * 100.0 / total, 4) if total > 0 else 0.0,
+        'serverAbortCount': srv_ab,
+        'serverAbortRatePct': round(srv_ab * 100.0 / total, 4) if total > 0 else 0.0,
+        'timeoutCount': to_cnt,
+        'timeoutRatePct': round(to_cnt * 100.0 / total, 4) if total > 0 else 0.0,
+        'scTimeoutCount': sc_cnt,
+        'clientAbortCount': cli_ab,
+        'clientAbortRatePct': round(cli_ab * 100.0 / total, 4) if total > 0 else 0.0,
+        'normalCloseCount': norm,
+        'retriedCount': retried,
+        'redispatchedCount': redisp,
+        'large10MBCount': int(raw_g.get('large10MBCount', 0)),
+        'totalClientMB': round(int(raw_g.get('totalBytesOut', 0)) / 1e6, 2),
+        'meanDurationSec': round(float(raw_g.get('durationSecSum', 0.0)) / total, 3) if total > 0 else None,
+        'medianDurationSec': round(median(dur_xs), 3) if dur_xs else None,
+        'p90DurationSec': quantile(dur_xs, 0.90),
+        'medianBytesOutKB': round(median(kb_xs), 2) if kb_xs else None,
+        'p90BytesOutKB': quantile(kb_xs, 0.90),
+        'terminations': dict(raw_g.get('terminations', {})),
+    }
+
+
+def empty_cohorts() -> dict:
+    return {
+        'all10MBFullDur': [],
+        'short60sAtLeast25MB': [],
+        'short60sAtLeast25MBFullDur': [],
+        'short60s10To25MB': [],
+        'short60s10To25MBFullDur': [],
+        'longOver60s10MB': [],
+        'longOver60s10MBFullDur': [],
+    }
+
+
 def empty_bucket() -> dict:
     return {
         'totalBytesOut': 0,
@@ -282,27 +510,65 @@ def empty_bucket() -> dict:
         'allEpisodePeakSamples': [],
         'multiConnEpisodes': 0,
         'largeSessionSamples': [],
+        'cohorts': empty_cohorts(),
+        'reloadGroups': {
+            'acrossReload': empty_reload_group(),
+            'steadyState': empty_reload_group(),
+        },
         'sessionsClosed': 0,
+        'retriedSessions': 0,
+        'redispatchedSessions': 0,
         'openConcurrentMax': 0,
         'terminations': {},
         'perSlotBytes': {},
         'quality': empty_quality(),
+        'parseAudit': empty_parse_audit(),
     }
+
+
+def _ensure_parse_audit(pa: dict | None) -> dict:
+    base = empty_parse_audit()
+    if not isinstance(pa, dict):
+        return base
+    for k, v in base.items():
+        if k not in pa:
+            pa[k] = dict(v) if isinstance(v, dict) else v
+    if not isinstance(pa.get('parseFailReasons'), dict):
+        pa['parseFailReasons'] = {}
+    return pa
 
 
 def _ensure_bucket_fields(b: dict) -> dict:
     defaults = empty_bucket()
     for k, v in defaults.items():
         if k not in b:
-            b[k] = dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)
+            b[k] = json.loads(json.dumps(v))
     q_defaults = empty_quality()
     for k, v in q_defaults.items():
         if k not in b['quality']:
             b['quality'][k] = dict(v) if isinstance(v, dict) else v
+    b['parseAudit'] = _ensure_parse_audit(b.get('parseAudit'))
+    c_defaults = empty_cohorts()
+    if not isinstance(b.get('cohorts'), dict):
+        b['cohorts'] = empty_cohorts()
+    else:
+        for k, v in c_defaults.items():
+            if k not in b['cohorts']:
+                b['cohorts'][k] = list(v)
+    if not isinstance(b.get('reloadGroups'), dict):
+        b['reloadGroups'] = {'acrossReload': empty_reload_group(), 'steadyState': empty_reload_group()}
+    else:
+        for gname in ('acrossReload', 'steadyState'):
+            if not isinstance(b['reloadGroups'].get(gname), dict):
+                b['reloadGroups'][gname] = empty_reload_group()
+            else:
+                for gk, gv in empty_reload_group().items():
+                    if gk not in b['reloadGroups'][gname]:
+                        b['reloadGroups'][gname][gk] = dict(gv) if isinstance(gv, dict) else (list(gv) if isinstance(gv, list) else gv)
     return b
 
 
-def render_bucket(raw_b: dict) -> dict:
+def render_bucket(raw_b: dict, reload_summary: dict | None = None) -> dict:
     b = _ensure_bucket_fields(raw_b)
     terms = dict(b.get('terminations', {}))
     client_resets = sum(terms.get(k, 0) for k in ('CD', 'cD', 'CH', 'cH', 'CR', 'cR'))
@@ -330,26 +596,67 @@ def render_bucket(raw_b: dict) -> dict:
         'floorMbps': TRANSFER_FLOOR_MBPS,
         'minBytes': BURST_MIN_BYTES,
     }
+    coh = b.get('cohorts', {})
+    large_cohorts = {
+        'all10MB': {
+            'xferRate': summarize_rates(b.get('largeSessionSamples', [])),
+            'fullDurationRate': summarize_rates(coh.get('all10MBFullDur', [])),
+        },
+        'short60sAtLeast25MB': {
+            'xferRate': summarize_rates(coh.get('short60sAtLeast25MB', [])),
+            'fullDurationRate': summarize_rates(coh.get('short60sAtLeast25MBFullDur', [])),
+        },
+        'short60s10To25MB': {
+            'xferRate': summarize_rates(coh.get('short60s10To25MB', [])),
+            'fullDurationRate': summarize_rates(coh.get('short60s10To25MBFullDur', [])),
+        },
+        'longOver60s10MB': {
+            'xferRate': summarize_rates(coh.get('longOver60s10MB', [])),
+            'fullDurationRate': summarize_rates(coh.get('longOver60s10MBFullDur', [])),
+        },
+        'tlsIdleNote': (
+            'HAProxy mode tcp cannot confirm application-layer idle time inside encrypted TLS tunnels; '
+            'backendAggregateActive is listed separately.'
+        ),
+    }
+    rg = b.get('reloadGroups', {})
+    reload_corr = {
+        'acrossReload': render_reload_group(rg.get('acrossReload', {})),
+        'steadyState': render_reload_group(rg.get('steadyState', {})),
+        'formerWorkerLifetimes': reload_summary or {},
+        'associationOnlyNote': (
+            'Observational association only: longer-lived and higher-byte sessions have higher probability '
+            'of overlapping a reload (length-biased sampling); differences do not prove reload causation.'
+        ),
+    }
     single_sessions = {
         'total': b.get('sessionsClosed', 0),
+        'retriedTotal': int(b.get('retriedSessions', 0)),
+        'redispatchedTotal': int(b.get('redispatchedSessions', 0)),
         'large10MB': summarize_rates(b.get('largeSessionSamples', [])),
+        'largeSessionCohorts': large_cohorts,
         'clientAbortsOrTimeouts': client_resets,
         'serverErrorsOrTimeouts': server_resets,
         'terminations': terms,
         'notes': {
             'unclosedInFlightExcluded': True,
             'longConnectionIdleDilutionPossible': True,
+            'tcpCannotObserveTlsInternalIdle': True,
         },
     }
     q = dict(b.get('quality', {}))
     q['missingGapSeconds'] = round(float(q.get('missingGapSeconds', 0.0)), 2)
+    q['parseAudit'] = _ensure_parse_audit(dict(b.get('parseAudit') or {}))
 
     return {
         'totalClientMB': round(b.get('totalBytesOut', 0) / 1e6, 2),
         # Layer 1: Backend aggregate active windows (all concurrent connections combined)
         'backendAggregateActive': agg_summary,
-        # Layer 2: Per-connection closed TCP session throughput (cf_sess log)
+        # Layer 2: Per-connection closed TCP session throughput (cf_sess log) + 3 duration/size cohorts
         'singleConnectionSessions': single_sessions,
+        'largeSessionCohorts': large_cohorts,
+        # Reload vs steady-state termination & SD association (denominator = all closed sessions in group)
+        'reloadCorrelation': reload_corr,
         # Layer 3: Single-connection contiguous transfer episodes (>= 0.5 Mbps floor, >= 10 MB)
         'singleTransferEpisodes10MB': single_episodes,
         'backendTransferEpisodes10MB': backend_episodes,
@@ -372,7 +679,8 @@ def render_bucket(raw_b: dict) -> dict:
 
 
 class TelemetryTracker:
-    def __init__(self, state: dict | None = None):
+    def __init__(self, state: dict | None = None, events_file: Path | None = None):
+        self.events_file = events_file if events_file is not None else EVENTS_FILE
         self.days: dict[str, dict] = {}
         if state and isinstance(state.get('_rawDays'), dict):
             for d, obj in state['_rawDays'].items():
@@ -386,6 +694,55 @@ class TelemetryTracker:
         self.episode: dict | None = None
         self.last_source_gen: int | None = (state or {}).get('_lastSourceGen')
         self.journal_cursor: str | None = (state or {}).get('_journalCursor')
+        self.p21_backfilled: bool = bool((state or {}).get('_p21Backfilled', False))
+        self.reload_events: list[dict] = list((state or {}).get('_reloadEvents') or [])
+        raw_seen = list((state or {}).get('_seenSessionIds') or [])
+        self.seen_session_ids: dict[str, None] = {str(x): None for x in raw_seen[-12000:] if x}
+        self.journal_watermark_ts: float | None = (state or {}).get('_journalWatermarkTs')
+        self.last_journal_poll_ts: float | None = (state or {}).get('_lastJournalPollTs')
+        raw_pa = dict((state or {}).get('parseAudit') or {})
+        self.parse_audit: dict = _ensure_parse_audit(raw_pa)
+        if 'auditStartedAt' in raw_pa:
+            self.parse_audit['auditStartedAt'] = raw_pa['auditStartedAt']
+        else:
+            self.parse_audit['auditStartedAt'] = round(time.time(), 3)
+        if 'auditStartCursor' in raw_pa:
+            self.parse_audit['auditStartCursor'] = raw_pa['auditStartCursor']
+        else:
+            self.parse_audit['auditStartCursor'] = self.journal_cursor
+        self.parse_audit['lastAuditCursor'] = raw_pa.get('lastAuditCursor', self.journal_cursor)
+        self._pending_events: list[dict] = []
+        self._last_compact_ts: float = 0.0
+        cov_prev = dict((state or {}).get('eventsCoverage') or {})
+        self.coverage_stats: dict = {
+            'rolled24hDropped': int(cov_prev.get('rolled24hDropped', 0)),
+            'sizeCapTruncatedWithin24h': int(cov_prev.get('sizeCapTruncatedWithin24h', 0)),
+            'truncatedWithin24h': bool(cov_prev.get('truncatedWithin24h', False)),
+            'corruptLinesDropped': int(cov_prev.get('corruptLinesDropped', 0)),
+            'fileBytes': int(cov_prev.get('fileBytes', 0)),
+            'winCount': int(cov_prev.get('winCount', 0)),
+            'winOldestTs': cov_prev.get('winOldestTs'),
+            'winNewestTs': cov_prev.get('winNewestTs'),
+            'sessCount': int(cov_prev.get('sessCount', 0)),
+            'sessOldestCloseTs': cov_prev.get('sessOldestCloseTs'),
+            'sessNewestCloseTs': cov_prev.get('sessNewestCloseTs'),
+            'reloadCount': int(cov_prev.get('reloadCount', 0)),
+        }
+
+    def _queue_event(self, ev: dict) -> None:
+        self._pending_events.append(ev)
+
+    def _remember_session_id(self, sid: str) -> bool:
+        """Return False if sid was already processed, True if newly recorded."""
+        if not sid:
+            return True
+        if sid in self.seen_session_ids:
+            return False
+        self.seen_session_ids[sid] = None
+        while len(self.seen_session_ids) > 12000:
+            oldest = next(iter(self.seen_session_ids))
+            self.seen_session_ids.pop(oldest, None)
+        return True
 
     def _buckets(self, ts: float) -> list[dict]:
         d = day_key(ts)
@@ -446,6 +803,98 @@ class TelemetryTracker:
             by_src[source] = int(by_src.get(source, 0)) + 1
             q['hasMissingData'] = True
 
+    def note_reload_start(self, reload_ts: float, dedup_id: str = '') -> None:
+        reload_ts = round(float(reload_ts), 3)
+        for existing in self.reload_events[-8:]:
+            if (dedup_id and existing.get('id') == dedup_id) or abs(float(existing['reloadAt']) - reload_ts) < 0.25:
+                return
+        rec = {
+            'id': dedup_id,
+            'reloadAt': reload_ts,
+            'newWorkerPid': None,
+            'formerWorkerPid': None,
+            'formerExitedAt': None,
+            'lifetimeSec': None,
+            'exitCode': None,
+            'anonGen': anon_gen(self.last_source_gen),
+        }
+        self.reload_events.append(rec)
+        cutoff = reload_ts - KEEP_DAYS * 86400.0
+        if len(self.reload_events) > 512:
+            self.reload_events = [r for r in self.reload_events if float(r['reloadAt']) >= cutoff][-512:]
+        self._queue_event({
+            't': 'reload',
+            'ts': reload_ts,
+            'g': rec['anonGen'],
+            'id': dedup_id,
+        })
+
+    def note_new_worker(self, ts: float, worker_pid: str) -> None:
+        for rec in reversed(self.reload_events):
+            if rec.get('newWorkerPid') is None and 0.0 <= ts - float(rec['reloadAt']) <= 10.0:
+                rec['newWorkerPid'] = str(worker_pid)
+                break
+
+    def note_former_worker_exit(self, exit_ts: float, worker_pid: str, exit_code: int, dedup_id: str = '') -> None:
+        exit_ts = round(float(exit_ts), 3)
+        wpid = str(worker_pid)
+        for rec in self.reload_events:
+            if rec.get('exitId') and dedup_id and rec.get('exitId') == dedup_id:
+                return
+        # Match earliest unresolved reload strictly prior to exit_ts (where worker_pid != its forked newWorkerPid)
+        matched = None
+        for rec in self.reload_events:
+            if rec.get('formerExitedAt') is None and float(rec['reloadAt']) <= exit_ts + 0.05:
+                if rec.get('newWorkerPid') != wpid:
+                    matched = rec
+                    break
+        if matched is not None:
+            matched['formerWorkerPid'] = wpid
+            matched['formerExitedAt'] = exit_ts
+            matched['lifetimeSec'] = round(max(0.0, exit_ts - float(matched['reloadAt'])), 3)
+            matched['exitCode'] = int(exit_code)
+            matched['exitId'] = dedup_id
+            self._queue_event({
+                't': 'worker_exit',
+                'reloadTs': matched['reloadAt'],
+                'exitTs': exit_ts,
+                'lifeSec': matched['lifetimeSec'],
+                'code': int(exit_code),
+                'g': matched.get('anonGen') or anon_gen(self.last_source_gen),
+                'id': dedup_id,
+            })
+
+    def _summarize_reloads(self, day_str: str | None = None, peak_only: bool = False) -> dict:
+        selected = []
+        for r in self.reload_events:
+            rts = float(r['reloadAt'])
+            if day_str is not None and day_key(rts) != day_str:
+                continue
+            if peak_only and not is_peak(rts):
+                continue
+            selected.append(r)
+        lifetimes = sorted(float(r['lifetimeSec']) for r in selected if r.get('lifetimeSec') is not None)
+        still_draining = sum(1 for r in selected if r.get('formerExitedAt') is None)
+        events_public = [
+            {
+                'reloadAt': r['reloadAt'],
+                'formerExitedAt': r.get('formerExitedAt'),
+                'lifetimeSec': r.get('lifetimeSec'),
+                'exitCode': r.get('exitCode'),
+                'anonGen': r.get('anonGen'),
+            }
+            for r in selected[-32:]
+        ]
+        return {
+            'reloadCount': len(selected),
+            'completedDrainCount': len(lifetimes),
+            'stillDrainingCount': still_draining,
+            'minLifetimeSec': round(lifetimes[0], 3) if lifetimes else None,
+            'medianLifetimeSec': round(median(lifetimes), 3) if lifetimes else None,
+            'maxLifetimeSec': round(lifetimes[-1], 3) if lifetimes else None,
+            'events': events_public,
+        }
+
     @staticmethod
     def _estimate_active_conns(stat: dict, prev_srvs: dict, delta_bout: int) -> int:
         bk = stat.get('backend') or {}
@@ -481,6 +930,17 @@ class TelemetryTracker:
                     b['perSlotBytes'][sv] = b['perSlotBytes'].get(sv, 0) + sb_delta
 
         rate_mbps = delta_bout * 8.0 / 1e6 / dt
+        if delta_bout > 0:
+            self._queue_event({
+                't': 'win',
+                's': round(t_start, 3),
+                'e': round(t_end, 3),
+                'b': int(delta_bout),
+                'c': int(active_conns),
+                'r': round(rate_mbps, 2),
+                'g': anon_gen(self.last_source_gen),
+            })
+
         if rate_mbps >= AGGREGATE_MIN_MBPS:
             for b in buckets:
                 self._append_bounded(b['aggregateActiveSamples'], rate_mbps)
@@ -582,69 +1042,440 @@ class TelemetryTracker:
         self.prev_stat = stat
         return round(rate_mbps, 2) if rate_mbps is not None else None
 
+    def _record_closed_session(
+        self,
+        parsed: dict,
+        close_ts: float,
+        ingested_ts: float,
+        dedup_id: str = '',
+        legacy_already_counted: bool = False,
+    ) -> bool:
+        if dedup_id and not self._remember_session_id(dedup_id):
+            return False
+        close_ts = round(float(close_ts), 3)
+        dur_ms = max(0, int(parsed.get('durMs', 0)))
+        accept_ts = round(float(parsed.get('acceptTs', close_ts - dur_ms / 1000.0)), 3)
+        bytes_out = int(parsed['bytesOut'])
+        term = str(parsed['term'])
+        retries_cnt = int(parsed.get('retries', 0))
+        redispatched = bool(parsed.get('redispatched', False))
+        retries_raw = str(parsed.get('retriesRaw', f'+{retries_cnt}' if redispatched else str(retries_cnt)))
+        mbps = float(parsed['mbps'])
+        full_mbps = float(parsed.get('fullDurMbps', mbps))
+        crossed_reload = any(
+            accept_ts <= float(r['reloadAt']) <= close_ts
+            for r in self.reload_events
+        )
+        gkey = 'acrossReload' if crossed_reload else 'steadyState'
+        cohort = classify_large_cohort(bytes_out, dur_ms)
+
+        for b in self._buckets(close_ts):
+            if not legacy_already_counted:
+                b['sessionsClosed'] += 1
+                if retries_cnt > 0:
+                    b['retriedSessions'] = int(b.get('retriedSessions', 0)) + 1
+                if redispatched:
+                    b['redispatchedSessions'] = int(b.get('redispatchedSessions', 0)) + 1
+                b['terminations'][term] = b['terminations'].get(term, 0) + 1
+                if bytes_out >= BURST_MIN_BYTES and mbps > 0:
+                    self._append_bounded(b['largeSessionSamples'], mbps)
+
+            if bytes_out >= BURST_MIN_BYTES and mbps > 0:
+                self._append_bounded(b['cohorts']['all10MBFullDur'], full_mbps)
+                if cohort:
+                    self._append_bounded(b['cohorts'][cohort], mbps)
+                    self._append_bounded(b['cohorts'][cohort + 'FullDur'], full_mbps)
+
+            rg = b['reloadGroups'][gkey]
+            rg['totalClosed'] += 1
+            if term == 'SD':
+                rg['sdCount'] += 1
+            if term in SERVER_ABORT_TERMS:
+                rg['serverAbortCount'] += 1
+            if term in TIMEOUT_TERMS:
+                rg['timeoutCount'] += 1
+            if term == 'sC':
+                rg['scTimeoutCount'] = int(rg.get('scTimeoutCount', 0)) + 1
+            if term in CLIENT_ABORT_TERMS:
+                rg['clientAbortCount'] += 1
+            if term == '--':
+                rg['normalCount'] += 1
+            if retries_cnt > 0:
+                rg['retriedCount'] = int(rg.get('retriedCount', 0)) + 1
+            if redispatched:
+                rg['redispatchedCount'] = int(rg.get('redispatchedCount', 0)) + 1
+            if bytes_out >= BURST_MIN_BYTES:
+                rg['large10MBCount'] += 1
+            rg['totalBytesOut'] += bytes_out
+            dur_sec = dur_ms / 1000.0
+            rg['durationSecSum'] = float(rg.get('durationSecSum', 0.0)) + dur_sec
+            self._append_bounded(rg['durationSecSamples'], dur_sec)
+            self._append_bounded(rg['bytesOutKBSamples'], bytes_out / 1000.0)
+            rg['terminations'][term] = rg['terminations'].get(term, 0) + 1
+
+        if bytes_out >= BURST_MIN_BYTES:
+            self._queue_event({
+                't': 'sess',
+                'a': accept_ts,
+                'c': close_ts,
+                'i': round(float(ingested_ts), 3),
+                'bo': bytes_out,
+                'bi': int(parsed.get('bytesIn', 0)),
+                'dm': dur_ms,
+                'xm': int(parsed.get('xferMs', dur_ms)),
+                'mbps': mbps,
+                'fmbps': full_mbps,
+                'cohort': cohort,
+                'tm': term,
+                'rt': retries_raw,
+                'rd': redispatched,
+                'sv': str(parsed.get('srv', '')),
+                'xr': crossed_reload,
+                'g': anon_gen(self.last_source_gen),
+                'id': dedup_id,
+            })
+        return True
+
+    def _note_parse_audit(self, ts: float, updater) -> None:
+        updater(self.parse_audit)
+        if ts > 0:
+            for b in self._buckets(ts):
+                updater(_ensure_parse_audit(b.setdefault('parseAudit', empty_parse_audit())))
+
     def ingest_sess_lines(self, ts: float, lines: list[str]) -> int:
         count = 0
         for line in lines:
-            parsed = parse_cf_sess_line(line)
-            if not parsed:
+            if not isinstance(line, str) or not line.strip():
                 continue
-            count += 1
-            for b in self._buckets(ts):
-                b['sessionsClosed'] += 1
-                term = parsed['term']
-                b['terminations'][term] = b['terminations'].get(term, 0) + 1
-                if parsed['bytesOut'] >= BURST_MIN_BYTES and parsed['mbps'] > 0:
-                    self._append_bounded(b['largeSessionSamples'], parsed['mbps'])
+            has_marker = bool(CF_SESS_MARKER_RE.search(line))
+            parsed, reason = parse_cf_sess_detailed(line)
+            if parsed is not None:
+                def _upd_ok(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['rawCfSessEventsTotal'] += 1
+                    pa['parsedSessOk'] += 1
+                    if parsed.get('retries', 0) > 0:
+                        pa['retriedSessions'] += 1
+                    if parsed.get('redispatched'):
+                        pa['redispatchedSessions'] += 1
+                    if parsed.get('term') == 'sC':
+                        pa['scTimeoutSessions'] += 1
+                self._note_parse_audit(ts, _upd_ok)
+                if self._record_closed_session(parsed, close_ts=ts, ingested_ts=ts):
+                    count += 1
+            elif reason == 'other_backend_skipped':
+                def _upd_other(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['rawCfSessEventsTotal'] += 1
+                    pa['otherBackendSkipped'] += 1
+                self._note_parse_audit(ts, _upd_other)
+            elif reason is not None:
+                def _upd_fail(pa, r=reason, hm=has_marker):
+                    pa['rawEventsTotal'] += 1
+                    if hm:
+                        pa['rawCfSessEventsTotal'] += 1
+                    pa['parseFailedCount'] += 1
+                    _bump_reason(pa['parseFailReasons'], r)
+                self._note_parse_audit(ts, _upd_fail)
+            else:
+                def _upd_info(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['nonSessionInfoLines'] += 1
+                self._note_parse_audit(ts, _upd_info)
         return count
 
+    def ingest_journal_json_lines(
+        self,
+        ingested_ts: float,
+        raw_lines: list[str],
+        legacy_stop_cursor: str | None = None,
+    ) -> int:
+        entries = []
+        for ln in raw_lines:
+            if not isinstance(ln, str) or not ln.strip():
+                continue
+            parsed = parse_journal_json_entry(ln)
+            if parsed:
+                entries.append(parsed)
+        if not entries:
+            return 0
+
+        # Pass 1: register reload starts/forks/exits first so sessions in the same poll see exact reload timestamps
+        for e in entries:
+            if e['kind'] == 'reload_start':
+                self.note_reload_start(e['ts'], e['id'])
+            elif e['kind'] == 'new_worker':
+                self.note_new_worker(e['ts'], e['workerPid'])
+            elif e['kind'] == 'former_exit':
+                self.note_former_worker_exit(e['ts'], e['workerPid'], e['exitCode'], e['id'])
+
+        # Pass 2: ingest closed sessions & audit every single raw event strictly by event timestamp
+        in_legacy_zone = bool(legacy_stop_cursor)
+        sess_count = 0
+        last_cursor = None
+        max_event_ts = self.journal_watermark_ts or 0.0
+        for e in entries:
+            ets = float(e.get('ts') or 0.0)
+            audit_ts = ets if ets > 0 else float(ingested_ts)
+            if ets > max_event_ts:
+                max_event_ts = ets
+            if e.get('cursor'):
+                last_cursor = e['cursor']
+            kind = e['kind']
+            if kind == 'sess':
+                s_obj = e['sess']
+                recorded = self._record_closed_session(
+                    s_obj,
+                    close_ts=ets,
+                    ingested_ts=ingested_ts,
+                    dedup_id=e['id'],
+                    legacy_already_counted=in_legacy_zone,
+                )
+                if recorded:
+                    sess_count += 1
+                    def _upd_s_ok(pa, so=s_obj):
+                        pa['rawEventsTotal'] += 1
+                        pa['rawCfSessEventsTotal'] += 1
+                        pa['parsedSessOk'] += 1
+                        if so.get('retries', 0) > 0:
+                            pa['retriedSessions'] += 1
+                        if so.get('redispatched'):
+                            pa['redispatchedSessions'] += 1
+                        if so.get('term') == 'sC':
+                            pa['scTimeoutSessions'] += 1
+                    self._note_parse_audit(audit_ts, _upd_s_ok)
+                else:
+                    def _upd_dup(pa):
+                        pa['rawEventsTotal'] += 1
+                        pa['rawCfSessEventsTotal'] += 1
+                        pa['dedupSkippedSessions'] += 1
+                    self._note_parse_audit(audit_ts, _upd_dup)
+            elif kind in ('reload_start', 'new_worker', 'former_exit'):
+                def _upd_life(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['parsedLifecycleOk'] += 1
+                self._note_parse_audit(audit_ts, _upd_life)
+            elif kind == 'other_backend':
+                def _upd_ob(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['rawCfSessEventsTotal'] += 1
+                    pa['otherBackendSkipped'] += 1
+                self._note_parse_audit(audit_ts, _upd_ob)
+            elif kind == 'sess_parse_error':
+                rsn = str(e.get('reason') or 'unrecognized_cf_sess_layout')
+                def _upd_s_err(pa, r=rsn):
+                    pa['rawEventsTotal'] += 1
+                    pa['rawCfSessEventsTotal'] += 1
+                    pa['parseFailedCount'] += 1
+                    _bump_reason(pa['parseFailReasons'], r)
+                self._note_parse_audit(audit_ts, _upd_s_err)
+            elif kind == 'parse_error':
+                rsn = str(e.get('reason') or 'invalid_journal_json')
+                def _upd_j_err(pa, r=rsn):
+                    pa['rawEventsTotal'] += 1
+                    pa['parseFailedCount'] += 1
+                    _bump_reason(pa['parseFailReasons'], r)
+                self._note_parse_audit(audit_ts, _upd_j_err)
+            else:
+                def _upd_other_info(pa):
+                    pa['rawEventsTotal'] += 1
+                    pa['nonSessionInfoLines'] += 1
+                self._note_parse_audit(audit_ts, _upd_other_info)
+
+            if in_legacy_zone and e.get('cursor') == legacy_stop_cursor:
+                in_legacy_zone = False
+
+        if max_event_ts > 0:
+            self.journal_watermark_ts = round(max_event_ts, 3)
+        self.last_journal_poll_ts = round(float(ingested_ts), 3)
+        if last_cursor:
+            self.journal_cursor = last_cursor
+            self.parse_audit['lastAuditCursor'] = last_cursor
+        return sess_count
+
+    def backfill_p21_from_journal(self, now_ts: float) -> int:
+        if self.p21_backfilled:
+            return 0
+        since_epoch = max(0, int(now_ts - ROLLING_EVENTS_SEC))
+        cmd = ['journalctl', '-u', 'haproxy', '--no-pager', '-o', 'json', f'--since=@{since_epoch}']
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
+            if p.returncode != 0:
+                self.note_collection_error(now_ts, 'journal_backfill')
+                return 0
+            raw_lines = p.stdout.splitlines()
+            # Check whether saved legacy journal_cursor appears inside this 24h slice
+            legacy_cur = self.journal_cursor
+            has_legacy_cur = False
+            if legacy_cur:
+                needle = f'"{legacy_cur}"'
+                has_legacy_cur = any(needle in ln for ln in raw_lines)
+            cnt = self.ingest_journal_json_lines(
+                now_ts,
+                raw_lines,
+                legacy_stop_cursor=(legacy_cur if has_legacy_cur else None),
+            )
+            self.p21_backfilled = True
+            return cnt
+        except (OSError, subprocess.SubprocessError):
+            self.note_collection_error(now_ts, 'journal_backfill')
+            return 0
+
     def poll_journal(self, ts: float) -> int:
-        cmd = ['journalctl', '-u', 'haproxy', '--no-pager', '-o', 'cat', '--show-cursor']
+        if not self.p21_backfilled:
+            return self.backfill_p21_from_journal(ts)
+        cmd = ['journalctl', '-u', 'haproxy', '--no-pager', '-o', 'json']
         if self.journal_cursor:
             cmd.extend(['--after-cursor', self.journal_cursor])
         else:
-            cmd.extend(['-n', '200'])
+            cmd.extend(['-n', '300'])
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0)
             if p.returncode != 0:
                 self.note_collection_error(ts, 'journal')
                 return 0
-            lines = p.stdout.splitlines()
-            cursor = None
-            body = []
-            for ln in lines:
-                if ln.startswith('-- cursor: '):
-                    cursor = ln[len('-- cursor: '):].strip()
-                elif 'cf_sess ' in ln:
-                    body.append(ln)
-            if cursor:
-                self.journal_cursor = cursor
-            return self.ingest_sess_lines(ts, body)
+            self.last_journal_poll_ts = round(float(ts), 3)
+            return self.ingest_journal_json_lines(ts, p.stdout.splitlines())
         except (OSError, subprocess.SubprocessError):
             self.note_collection_error(ts, 'journal')
             return 0
+
+    @staticmethod
+    def _event_ts(ev: dict) -> float:
+        t = ev.get('t')
+        if t == 'win':
+            return float(ev.get('e', ev.get('s', 0.0)))
+        if t == 'sess':
+            return float(ev.get('c', 0.0))
+        if t == 'worker_exit':
+            return float(ev.get('exitTs', ev.get('reloadTs', 0.0)))
+        return float(ev.get('ts', 0.0))
+
+    def flush_events(self, now_ts: float, force_compact: bool = False) -> dict:
+        path = self.events_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self._pending_events:
+            chunk = ''.join(json.dumps(ev, separators=(',', ':')) + '\n' for ev in self._pending_events)
+            self._pending_events.clear()
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, chunk.encode('utf-8'))
+            finally:
+                os.close(fd)
+
+        cur_size = path.stat().st_size if path.exists() else 0
+        need_compact = (
+            force_compact
+            or self._last_compact_ts == 0.0
+            or (now_ts - self._last_compact_ts >= COMPACT_CHECK_SEC)
+            or (cur_size > MAX_EVENTS_BYTES)
+        )
+        if need_compact and path.exists():
+            cutoff = now_ts - ROLLING_EVENTS_SEC
+            kept_lines: list[tuple[dict, str]] = []
+            for raw in path.read_text(encoding='utf-8', errors='replace').splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    self.coverage_stats['corruptLinesDropped'] += 1
+                    continue
+                if self._event_ts(ev) < cutoff:
+                    self.coverage_stats['rolled24hDropped'] += 1
+                    continue
+                kept_lines.append((ev, json.dumps(ev, separators=(',', ':')) + '\n'))
+
+            total_bytes = sum(len(s.encode('utf-8')) for _, s in kept_lines)
+            if total_bytes > MAX_EVENTS_BYTES:
+                while kept_lines and total_bytes > TARGET_COMPACT_BYTES:
+                    _, dropped_s = kept_lines.pop(0)
+                    total_bytes -= len(dropped_s.encode('utf-8'))
+                    self.coverage_stats['sizeCapTruncatedWithin24h'] += 1
+                    self.coverage_stats['truncatedWithin24h'] = True
+
+            atomic_write(path, ''.join(s for _, s in kept_lines), 0o600)
+            self._last_compact_ts = now_ts
+
+            win_ts = [float(ev.get('s', 0.0)) for ev, _ in kept_lines if ev.get('t') == 'win']
+            win_end_ts = [float(ev.get('e', 0.0)) for ev, _ in kept_lines if ev.get('t') == 'win']
+            sess_ts = [float(ev.get('c', 0.0)) for ev, _ in kept_lines if ev.get('t') == 'sess']
+            rel_cnt = sum(1 for ev, _ in kept_lines if ev.get('t') == 'reload')
+
+            self.coverage_stats.update({
+                'fileBytes': total_bytes,
+                'winCount': len(win_ts),
+                'winOldestTs': round(min(win_ts), 3) if win_ts else None,
+                'winNewestTs': round(max(win_end_ts), 3) if win_end_ts else None,
+                'sessCount': len(sess_ts),
+                'sessOldestCloseTs': round(min(sess_ts), 3) if sess_ts else None,
+                'sessNewestCloseTs': round(max(sess_ts), 3) if sess_ts else None,
+                'reloadCount': rel_cnt,
+            })
+        else:
+            self.coverage_stats['fileBytes'] = cur_size
+
+        return self.build_coverage_report()
+
+    def build_coverage_report(self) -> dict:
+        fbytes = int(self.coverage_stats.get('fileBytes', 0))
+        return {
+            'eventsFile': str(self.events_file),
+            'rollingWindowHours': 24,
+            'fileBytes': fbytes,
+            'maxCapBytes': MAX_EVENTS_BYTES,
+            'hardTargetBytes': 2_000_000,
+            'under2MBTarget': fbytes < 2_000_000,
+            'nonEmptyWindowsRetained': int(self.coverage_stats.get('winCount', 0)),
+            'winCoverageStartTs': self.coverage_stats.get('winOldestTs'),
+            'winCoverageEndTs': self.coverage_stats.get('winNewestTs'),
+            'largeSessionsRetained': int(self.coverage_stats.get('sessCount', 0)),
+            'sessCoverageStartCloseTs': self.coverage_stats.get('sessOldestCloseTs'),
+            'sessCoverageEndCloseTs': self.coverage_stats.get('sessNewestCloseTs'),
+            'reloadEventsRetained': int(self.coverage_stats.get('reloadCount', 0)),
+            'journalWatermarkTs': self.journal_watermark_ts,
+            'lastJournalPollTs': self.last_journal_poll_ts,
+            'rolled24hDropped': int(self.coverage_stats.get('rolled24hDropped', 0)),
+            'sizeCapTruncatedWithin24h': int(self.coverage_stats.get('sizeCapTruncatedWithin24h', 0)),
+            'truncatedWithin24h': bool(self.coverage_stats.get('truncatedWithin24h', False)),
+            'corruptLinesDropped': int(self.coverage_stats.get('corruptLinesDropped', 0)),
+        }
 
     def export(self, now_ts: float, source_gen: int = 0) -> dict:
         if source_gen:
             self.note_generation(now_ts, source_gen)
         rendered = {
-            d: {'peak': render_bucket(v['peak']), 'allDay': render_bucket(v['allDay'])}
+            d: {
+                'peak': render_bucket(v['peak'], self._summarize_reloads(d, peak_only=True)),
+                'allDay': render_bucket(v['allDay'], self._summarize_reloads(d, peak_only=False)),
+            }
             for d, v in sorted(self.days.items())
         }
         return {
-            'schema': 2,
+            'schema': 3,
             'ok': True,
             'updatedAt': datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
             'localDate': day_key(now_ts),
             'inPeakWindow': is_peak(now_ts),
             'sourceGeneratedAt': source_gen or (self.last_source_gen or 0),
+            'anonymizedGeneration': anon_gen(source_gen or (self.last_source_gen or 0)),
             'activeThresholdMbps': ACTIVE_MIN_MBPS,
             'aggregateThresholdMbps': AGGREGATE_MIN_MBPS,
             'episodeFloorMbps': TRANSFER_FLOOR_MBPS,
             'burstMinBytes': BURST_MIN_BYTES,
+            'parseAudit': _ensure_parse_audit(dict(self.parse_audit)),
+            'eventsCoverage': self.build_coverage_report(),
+            'recentReloads': self._summarize_reloads(),
             'limitations': LIMITATIONS,
             'daily': rendered,
+            '_p21Backfilled': self.p21_backfilled,
             '_journalCursor': self.journal_cursor,
+            '_journalWatermarkTs': self.journal_watermark_ts,
+            '_lastJournalPollTs': self.last_journal_poll_ts,
             '_lastSourceGen': self.last_source_gen,
+            '_reloadEvents': self.reload_events,
+            '_seenSessionIds': list(self.seen_session_ids.keys())[-12000:],
             '_rawDays': self.days,
         }
 
@@ -666,6 +1497,354 @@ def print_public_status(path: Path = OUT_FILE) -> int:
     return 0
 
 
+def slice_event_window(
+    journal_raw_lines: list[str],
+    telemetry_events: list[dict] | None,
+    win_start: float,
+    win_end: float,
+) -> dict:
+    """Strictly slice HAProxy journald JSON events and P2.1 2s active windows by event time [win_start, win_end).
+
+    Invariants:
+    - NEVER reads mutable rolling bucket accumulators (which could include post-freeze conditional probes).
+    - Accounts for every single raw journal line (rawEventsTotal == parsed + skipped + failed).
+    - Explicitly tags cross-boundary sessions (acceptTs < win_start <= closeTs < win_end and acceptTs < win_end <= closeTs)
+      and cross-boundary 2s active windows (s < win_start < e or s < win_end < e).
+    """
+    if win_end <= win_start:
+        raise ValueError('win_end must be strictly greater than win_start')
+
+    audit_all = empty_parse_audit()
+    audit_in_window = empty_parse_audit()
+    reloads: list[dict] = []
+    raw_sessions: list[dict] = []
+    seen_ids: set[str] = set()
+    max_journal_ts = 0.0
+
+    for ln in journal_raw_lines:
+        if not isinstance(ln, str) or not ln.strip():
+            continue
+        audit_all['rawEventsTotal'] += 1
+        entry = parse_journal_json_entry(ln)
+        if entry is None:
+            continue
+        ets = float(entry.get('ts') or 0.0)
+        if ets > max_journal_ts:
+            max_journal_ts = ets
+        in_win = (win_start <= ets < win_end)
+        if in_win:
+            audit_in_window['rawEventsTotal'] += 1
+
+        kind = entry['kind']
+        if kind == 'reload_start':
+            audit_all['parsedLifecycleOk'] += 1
+            if in_win:
+                audit_in_window['parsedLifecycleOk'] += 1
+            if not reloads or abs(reloads[-1]['reloadAt'] - ets) >= 0.25:
+                reloads.append({
+                    'reloadAt': ets,
+                    'newWorkerPid': None,
+                    'formerWorkerPid': None,
+                    'formerExitedAt': None,
+                    'lifetimeSec': None,
+                    'exitCode': None,
+                })
+        elif kind == 'new_worker':
+            audit_all['parsedLifecycleOk'] += 1
+            if in_win:
+                audit_in_window['parsedLifecycleOk'] += 1
+            if reloads and reloads[-1]['newWorkerPid'] is None and 0.0 <= ets - reloads[-1]['reloadAt'] <= 10.0:
+                reloads[-1]['newWorkerPid'] = entry['workerPid']
+        elif kind == 'former_exit':
+            audit_all['parsedLifecycleOk'] += 1
+            if in_win:
+                audit_in_window['parsedLifecycleOk'] += 1
+            for r_it in reloads:
+                if r_it['formerExitedAt'] is None and r_it['reloadAt'] <= ets + 0.05 and r_it['newWorkerPid'] != entry['workerPid']:
+                    r_it['formerWorkerPid'] = entry['workerPid']
+                    r_it['formerExitedAt'] = ets
+                    r_it['lifetimeSec'] = round(max(0.0, ets - r_it['reloadAt']), 3)
+                    r_it['exitCode'] = entry['exitCode']
+                    break
+        elif kind == 'sess':
+            audit_all['rawCfSessEventsTotal'] += 1
+            if in_win:
+                audit_in_window['rawCfSessEventsTotal'] += 1
+            sid = entry['id']
+            if sid and sid in seen_ids:
+                audit_all['dedupSkippedSessions'] += 1
+                if in_win:
+                    audit_in_window['dedupSkippedSessions'] += 1
+                continue
+            if sid:
+                seen_ids.add(sid)
+            s_obj = dict(entry['sess'])
+            audit_all['parsedSessOk'] += 1
+            if s_obj.get('retries', 0) > 0:
+                audit_all['retriedSessions'] += 1
+            if s_obj.get('redispatched'):
+                audit_all['redispatchedSessions'] += 1
+            if s_obj.get('term') == 'sC':
+                audit_all['scTimeoutSessions'] += 1
+            if in_win:
+                audit_in_window['parsedSessOk'] += 1
+                if s_obj.get('retries', 0) > 0:
+                    audit_in_window['retriedSessions'] += 1
+                if s_obj.get('redispatched'):
+                    audit_in_window['redispatchedSessions'] += 1
+                if s_obj.get('term') == 'sC':
+                    audit_in_window['scTimeoutSessions'] += 1
+            raw_sessions.append(s_obj)
+        elif kind == 'other_backend':
+            audit_all['rawCfSessEventsTotal'] += 1
+            audit_all['otherBackendSkipped'] += 1
+            if in_win:
+                audit_in_window['rawCfSessEventsTotal'] += 1
+                audit_in_window['otherBackendSkipped'] += 1
+        elif kind == 'sess_parse_error':
+            rsn = str(entry.get('reason') or 'unrecognized_cf_sess_layout')
+            audit_all['rawCfSessEventsTotal'] += 1
+            audit_all['parseFailedCount'] += 1
+            _bump_reason(audit_all['parseFailReasons'], rsn)
+            if in_win:
+                audit_in_window['rawCfSessEventsTotal'] += 1
+                audit_in_window['parseFailedCount'] += 1
+                _bump_reason(audit_in_window['parseFailReasons'], rsn)
+        elif kind == 'parse_error':
+            rsn = str(entry.get('reason') or 'invalid_journal_json')
+            audit_all['parseFailedCount'] += 1
+            _bump_reason(audit_all['parseFailReasons'], rsn)
+            if in_win:
+                audit_in_window['parseFailedCount'] += 1
+                _bump_reason(audit_in_window['parseFailReasons'], rsn)
+        else:
+            audit_all['nonSessionInfoLines'] += 1
+            if in_win:
+                audit_in_window['nonSessionInfoLines'] += 1
+
+    reload_timestamps = [r['reloadAt'] for r in reloads]
+    window_reloads = [r for r in reloads if win_start <= r['reloadAt'] < win_end]
+
+    excluded_pre_start = 0
+    excluded_post_end_total = 0
+    straddling_end_inflight = 0
+    opened_at_or_after_end = 0
+    in_window_sessions: list[dict] = []
+    cross_start_sessions_count = 0
+
+    raw_sessions.sort(key=lambda s: (float(s['closeTs']), str(s.get('id', ''))))
+    for s in raw_sessions:
+        cts = float(s['closeTs'])
+        ats = float(s['acceptTs'])
+        if cts < win_start:
+            excluded_pre_start += 1
+            continue
+        if cts >= win_end:
+            excluded_post_end_total += 1
+            if ats < win_end:
+                straddling_end_inflight += 1
+            else:
+                opened_at_or_after_end += 1
+            continue
+        crossed_rel = any(ats <= rts <= cts for rts in reload_timestamps)
+        cross_start = (ats < win_start)
+        if cross_start:
+            cross_start_sessions_count += 1
+        s_clean = dict(
+            s,
+            crossedReload=crossed_rel,
+            crossWindowStart=cross_start,
+            cohort=classify_large_cohort(int(s['bytesOut']), int(s['durMs'])),
+        )
+        in_window_sessions.append(s_clean)
+
+    # Populate reload groups & large session cohorts strictly from in_window_sessions
+    rg_map = {'acrossReload': empty_reload_group(), 'steadyState': empty_reload_group()}
+    large_sessions: list[dict] = []
+    cohorts = empty_cohorts()
+    large_xfer_samples: list[float] = []
+    terms_all: dict[str, int] = {}
+
+    for s in in_window_sessions:
+        term = str(s['term'])
+        bo = int(s['bytesOut'])
+        dm = int(s['durMs'])
+        mbps = float(s['mbps'])
+        fmbps = float(s['fullDurMbps'])
+        terms_all[term] = terms_all.get(term, 0) + 1
+        gkey = 'acrossReload' if s['crossedReload'] else 'steadyState'
+        rg = rg_map[gkey]
+        rg['totalClosed'] += 1
+        if term == 'SD':
+            rg['sdCount'] += 1
+        if term in SERVER_ABORT_TERMS:
+            rg['serverAbortCount'] += 1
+        if term in TIMEOUT_TERMS:
+            rg['timeoutCount'] += 1
+        if term == 'sC':
+            rg['scTimeoutCount'] += 1
+        if term in CLIENT_ABORT_TERMS:
+            rg['clientAbortCount'] += 1
+        if term == '--':
+            rg['normalCount'] += 1
+        if int(s.get('retries', 0)) > 0:
+            rg['retriedCount'] += 1
+        if bool(s.get('redispatched')):
+            rg['redispatchedCount'] += 1
+        if bo >= BURST_MIN_BYTES:
+            rg['large10MBCount'] += 1
+        rg['totalBytesOut'] += bo
+        dur_sec = dm / 1000.0
+        rg['durationSecSum'] += dur_sec
+        rg['durationSecSamples'].append(dur_sec)
+        rg['bytesOutKBSamples'].append(bo / 1000.0)
+        rg['terminations'][term] = rg['terminations'].get(term, 0) + 1
+
+        if bo >= BURST_MIN_BYTES:
+            large_sessions.append(s)
+            if mbps > 0:
+                large_xfer_samples.append(mbps)
+                cohorts['all10MBFullDur'].append(fmbps)
+                ck = s['cohort']
+                if ck:
+                    cohorts[ck].append(mbps)
+                    cohorts[ck + 'FullDur'].append(fmbps)
+
+    # Slice 2s active windows strictly by event time and explicitly tag cross-boundary windows
+    ev_list = list(telemetry_events or [])
+    collector_sess_by_id = {ev.get('id'): ev for ev in ev_list if ev.get('t') == 'sess' and ev.get('id')}
+    late_large_records = []
+    for ls in large_sessions:
+        cev = collector_sess_by_id.get(ls.get('id'))
+        if cev is None or float(cev.get('i', 0.0)) >= win_end:
+            late_large_records.append({
+                'reason': 'not_in_events_jsonl' if cev is None else 'ingested_at_or_after_window_end',
+                'session': ls,
+                'collectorIngestedTs': cev.get('i') if cev else None,
+            })
+
+    strict_interior_wins = 0
+    cross_start_wins = []
+    cross_end_wins = []
+    cross_both_wins = []
+    excluded_pre_wins = 0
+    excluded_post_wins = 0
+    interior_rates_1m: list[float] = []
+    clipped_all_rates_1m: list[float] = []
+
+    for ev in ev_list:
+        if ev.get('t') != 'win':
+            continue
+        ws = float(ev.get('s', 0.0))
+        we = float(ev.get('e', 0.0))
+        if we <= ws:
+            continue
+        if we <= win_start:
+            excluded_pre_wins += 1
+            continue
+        if ws >= win_end:
+            excluded_post_wins += 1
+            continue
+        raw_b = int(ev.get('b', 0))
+        cs, ce = max(win_start, ws), min(win_end, we)
+        cdt = ce - cs
+        frac = cdt / (we - ws)
+        clipped_b = round(raw_b * frac, 2)
+        rmbps = round((clipped_b * 8.0 / 1e6 / cdt), 2) if cdt > 0 else 0.0
+
+        if ws < win_start and we > win_end:
+            cross_both_wins.append({'s': ws, 'e': we, 'rawBytes': raw_b, 'clippedBytes': clipped_b, 'clippedMbps': rmbps, 'boundary': 'cross_both'})
+        elif ws < win_start:
+            cross_start_wins.append({'s': ws, 'e': we, 'rawBytes': raw_b, 'clippedBytes': clipped_b, 'clippedMbps': rmbps, 'boundary': 'cross_start'})
+        elif we > win_end:
+            cross_end_wins.append({'s': ws, 'e': we, 'rawBytes': raw_b, 'clippedBytes': clipped_b, 'clippedMbps': rmbps, 'boundary': 'cross_end'})
+        else:
+            strict_interior_wins += 1
+            if rmbps >= AGGREGATE_MIN_MBPS:
+                interior_rates_1m.append(rmbps)
+        if rmbps >= AGGREGATE_MIN_MBPS:
+            clipped_all_rates_1m.append(rmbps)
+
+    lifetimes = sorted(float(r['lifetimeSec']) for r in window_reloads if r.get('lifetimeSec') is not None)
+    return {
+        'sourceMode': 'strict_event_time_slice',
+        'usesRollingBucketSummary': False,
+        'windowEpoch': [win_start, win_end],
+        'journalMaxEventTs': max_journal_ts,
+        'parseAuditAllInput': audit_all,
+        'parseAuditInWindow': audit_in_window,
+        'sessionBoundaryAudit': {
+            'inWindowClosedTotal': len(in_window_sessions),
+            'crossWindowStartClosedCount': cross_start_sessions_count,
+            'excludedPreWindowStartCount': excluded_pre_start,
+            'excludedPostWindowEndTotal': excluded_post_end_total,
+            'straddlingWindowEndInFlightCount': straddling_end_inflight,
+            'openedAtOrAfterWindowEndCount': opened_at_or_after_end,
+            'lateArrivingLargeRecordsCount': len(late_large_records),
+        },
+        'windowBoundaryAudit2s': {
+            'strictInteriorNonEmptyCount': strict_interior_wins,
+            'crossStartCount': len(cross_start_wins),
+            'crossEndCount': len(cross_end_wins),
+            'crossBothCount': len(cross_both_wins),
+            'excludedPreWindowStartWins': excluded_pre_wins,
+            'excludedPostWindowEndWins': excluded_post_wins,
+            'crossBoundaryWindows': cross_start_wins + cross_end_wins + cross_both_wins,
+            'strictInteriorAggregate1Mbps': summarize_rates(interior_rates_1m),
+            'withClippedCrossBoundaryAggregate1Mbps': summarize_rates(clipped_all_rates_1m),
+        },
+        'closedSessionsSummary': {
+            'totalClosed': len(in_window_sessions),
+            'retriedSessions': sum(1 for s in in_window_sessions if s.get('retries', 0) > 0),
+            'redispatchedSessions': sum(1 for s in in_window_sessions if s.get('redispatched')),
+            'scTimeoutSessions': sum(1 for s in in_window_sessions if s.get('term') == 'sC'),
+            'terminations': terms_all,
+            'large10MBCount': len(large_sessions),
+            'cohorts': {
+                'all10MB': {
+                    'xferRate': summarize_rates(large_xfer_samples),
+                    'fullDurationRate': summarize_rates(cohorts['all10MBFullDur']),
+                },
+                'short60sAtLeast25MB': {
+                    'xferRate': summarize_rates(cohorts['short60sAtLeast25MB']),
+                    'fullDurationRate': summarize_rates(cohorts['short60sAtLeast25MBFullDur']),
+                },
+                'short60s10To25MB': {
+                    'xferRate': summarize_rates(cohorts['short60s10To25MB']),
+                    'fullDurationRate': summarize_rates(cohorts['short60s10To25MBFullDur']),
+                },
+                'longOver60s10MB': {
+                    'xferRate': summarize_rates(cohorts['longOver60s10MB']),
+                    'fullDurationRate': summarize_rates(cohorts['longOver60s10MBFullDur']),
+                },
+            },
+            'largeSessionsDetail': large_sessions,
+        },
+        'reloadCorrelation': {
+            'acrossReload': render_reload_group(rg_map['acrossReload']),
+            'steadyState': render_reload_group(rg_map['steadyState']),
+            'windowReloads': {
+                'reloadCount': len(window_reloads),
+                'completedDrainCount': len(lifetimes),
+                'minLifetimeSec': round(lifetimes[0], 3) if lifetimes else None,
+                'medianLifetimeSec': round(median(lifetimes), 3) if lifetimes else None,
+                'maxLifetimeSec': round(lifetimes[-1], 3) if lifetimes else None,
+                'events': [
+                    {
+                        'reloadAt': r['reloadAt'],
+                        'formerExitedAt': r['formerExitedAt'],
+                        'lifetimeSec': r['lifetimeSec'],
+                        'exitCode': r['exitCode'],
+                    }
+                    for r in window_reloads
+                ],
+            },
+            'allInputReloadsCount': len(reloads),
+        },
+        'lateArrivingLargeRecords': late_large_records,
+    }
+
+
 def read_source_gen() -> int:
     try:
         return int(json.loads(STATUS_FILE.read_text()).get('sourceGeneratedAt') or 0)
@@ -673,7 +1852,48 @@ def read_source_gen() -> int:
         return 0
 
 
+def _run_cli_freeze_slice(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description='Strict event-time [start, end) slicer for frozen HAProxy telemetry')
+    ap.add_argument('--freeze-slice', action='store_true')
+    ap.add_argument('--start', '--start-epoch', dest='start', type=float, required=True, help='Window start Unix timestamp (inclusive)')
+    ap.add_argument('--end', '--end-epoch', dest='end', type=float, required=True, help='Window end Unix timestamp (exclusive)')
+    ap.add_argument('--journal-json', type=Path, default=None, help='Path to journalctl -u haproxy -o json output')
+    ap.add_argument('--journal-live', action='store_true', help='Read HAProxy journald JSON directly via read-only journalctl')
+    ap.add_argument('--events-jsonl', type=Path, default=None, help='Optional path to telemetry-events.jsonl')
+    args = ap.parse_args(argv)
+    if args.journal_json is not None:
+        if not args.journal_json.is_file():
+            sys.stderr.write(f'error: --journal-json file not found: {args.journal_json}\n')
+            return 2
+        j_lines = args.journal_json.read_text(encoding='utf-8', errors='replace').splitlines()
+    elif args.journal_live:
+        since_arg = f'--since=@{max(0, int(args.start) - 3600)}'
+        until_arg = f'--until=@{int(args.end) + 3600}'
+        p = subprocess.run(
+            ['journalctl', '-u', 'haproxy', '--no-pager', '-o', 'json', since_arg, until_arg],
+            capture_output=True, text=True, timeout=30.0, check=True,
+        )
+        j_lines = p.stdout.splitlines()
+    else:
+        sys.stderr.write('error: one of --journal-json <path> or --journal-live is required with --freeze-slice\n')
+        return 2
+    ev_list = []
+    if args.events_jsonl and args.events_jsonl.is_file():
+        for ln in args.events_jsonl.read_text(encoding='utf-8', errors='replace').splitlines():
+            if ln.strip():
+                try:
+                    ev_list.append(json.loads(ln))
+                except Exception:
+                    pass
+    res = slice_event_window(j_lines, ev_list, args.start, args.end)
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def main() -> int:
+    if '--freeze-slice' in sys.argv:
+        return _run_cli_freeze_slice(sys.argv[1:])
     if '--status' in sys.argv:
         return print_public_status()
     DIR.mkdir(parents=True, exist_ok=True)
@@ -683,7 +1903,7 @@ def main() -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if once else 0))
         except BlockingIOError:
             return 0
-        tracker = TelemetryTracker(load_existing(OUT_FILE))
+        tracker = TelemetryTracker(load_existing(OUT_FILE), events_file=EVENTS_FILE)
         running = True
 
         def stop(_sig, _frame):
@@ -714,11 +1934,12 @@ def main() -> int:
             except Exception:
                 tracker.note_collection_error(now, 'stat')
 
-            if now - last_journal >= 30.0 or once:
+            if now - last_journal >= JOURNAL_POLL_SEC or once:
                 tracker.poll_journal(now)
                 last_journal = now
 
             if now - last_persist >= 10.0 or once:
+                tracker.flush_events(now)
                 payload = tracker.export(now, cur_gen)
                 atomic_write(OUT_FILE, json.dumps(payload, separators=(',', ':')) + '\n', 0o600)
                 last_persist = now
@@ -730,6 +1951,8 @@ def main() -> int:
 
         tracker._close_burst()
         now = time.time()
+        tracker.poll_journal(now)
+        tracker.flush_events(now, force_compact=True)
         payload = tracker.export(now, read_source_gen())
         atomic_write(OUT_FILE, json.dumps(payload, separators=(',', ':')) + '\n', 0o600)
         return 0

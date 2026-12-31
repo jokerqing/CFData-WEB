@@ -8,6 +8,15 @@ import cf_candidates
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
 TEMPLATE = Path('/etc/haproxy/haproxy.cfg.template')
+LOCK_FILE = Path('/run/lock/cf-haproxy-update.lock')
+
+
+def _guard_not_prod_path(path: Path) -> None:
+    if 'unittest' in sys.modules or 'pytest' in sys.modules or os.environ.get('CFDATA_FORBID_PROD_PATHS') == '1':
+        p_str = Path(os.path.abspath(str(path))).as_posix()
+        for pref in ('/var/lib/cf-haproxy', '/etc/haproxy', '/etc/cf-haproxy', '/run/lock/cf-haproxy'):
+            if p_str == pref or p_str.startswith(pref):
+                raise AssertionError(f'FORBIDDEN production path write during test execution: {path}')
 MARKER_ALL = '    # MANAGED_CLOUDFLARE_SERVERS'
 MARKER_APAC = '    # MANAGED_CLOUDFLARE_APAC_SERVERS'
 MAX_AGE = 57600
@@ -206,6 +215,7 @@ def validate_source(payload, now=None, history_dir=None, audit=None, min_generat
 
 
 def atomic(path, text, mode=0o600):
+    _guard_not_prod_path(Path(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
@@ -406,8 +416,11 @@ def record_decisions(source, audit, outcome):
 
 
 def main():
+    _guard_not_prod_path(DIR)
+    _guard_not_prod_path(LOCK_FILE)
     DIR.mkdir(parents=True, exist_ok=True)
-    with Path('/run/lock/cf-haproxy-update.lock').open('w') as lock:
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open('w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

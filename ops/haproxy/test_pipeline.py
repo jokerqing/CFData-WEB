@@ -1,4 +1,5 @@
 """Offline tests for both hosts. Fixtures use reserved documentation networks."""
+import atexit
 import contextlib
 import importlib.machinery
 import io
@@ -6,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -14,11 +16,29 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
+_UNIT_SANDBOX_DIR = Path(tempfile.mkdtemp(prefix="cfdata-unit-sandbox-"))
+atexit.register(shutil.rmtree, _UNIT_SANDBOX_DIR, True)
 
 
 def load(name):
     module = types.ModuleType(name)
     importlib.machinery.SourceFileLoader(name, str(ROOT / name)).exec_module(module)
+    if name == "cf-haproxy-watchdog":
+        wd_root = _UNIT_SANDBOX_DIR / "watchdog-default"
+        wd_root.mkdir(parents=True, exist_ok=True)
+        module.DIR = wd_root
+        module.CONFIG = wd_root / "haproxy.cfg"
+        module.STATUS_FILE = wd_root / "status.json"
+        module.STATE_FILE = wd_root / "watchdog-state.json"
+        module.REPORT_FILE = wd_root / "watchdog.json"
+        module.LOCK_FILE = wd_root / "watchdog.lock"
+        module.ADMIN_SOCK = str(wd_root / "admin.sock")
+    elif name == "cf-haproxy-update":
+        up_root = _UNIT_SANDBOX_DIR / "update-default"
+        up_root.mkdir(parents=True, exist_ok=True)
+        module.DIR = up_root
+        module.CONFIG = up_root / "haproxy.cfg"
+        module.LOCK_FILE = up_root / "update.lock"
     return module
 
 

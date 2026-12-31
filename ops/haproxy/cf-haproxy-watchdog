@@ -8,14 +8,50 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-import cf_stability
-import cf_challenge
+
+_SELF_FILE = globals().get('__file__')
+_CAND_SEARCH_DIRS = tuple(
+    p for p in (
+        (Path(_SELF_FILE).resolve().parent if _SELF_FILE else None),
+        Path('/usr/local/sbin'),
+        Path('/usr/local/libexec'),
+    )
+    if p is not None
+)
+for _cand_dir in _CAND_SEARCH_DIRS:
+    _s = str(_cand_dir)
+    if _cand_dir.is_dir() and _s not in sys.path:
+        sys.path.insert(0, _s)
+
+import cf_stability  # noqa: E402
+import cf_challenge  # noqa: E402
+
+REQUIRED_CF_BUSY_SYMBOLS = (
+    'append_download_record',
+    'init_or_touch_ledger_source',
+    'record_ledger_anomaly_sidecar',
+    'set_watchdog_active',
+    'clear_watchdog_active',
+)
+CF_BUSY_IMPORT_ERROR: str | None = None
+try:
+    import cf_busy as _cf_busy_mod  # noqa: E402
+    _missing_syms = [s for s in REQUIRED_CF_BUSY_SYMBOLS if not hasattr(_cf_busy_mod, s)]
+    if _missing_syms:
+        CF_BUSY_IMPORT_ERROR = f'missing_symbols:{",".join(_missing_syms)}'
+        cf_busy = None
+    else:
+        cf_busy = _cf_busy_mod
+except Exception as _imp_exc:
+    CF_BUSY_IMPORT_ERROR = f'{type(_imp_exc).__name__}:{_imp_exc}'
+    cf_busy = None
 
 DIR = Path('/var/lib/cf-haproxy')
 CONFIG = Path('/etc/haproxy/haproxy.cfg')
@@ -59,7 +95,18 @@ def is_cf_official(host: str) -> bool:
         return False
 
 
+def _guard_not_prod_path(path: Path) -> None:
+    if cf_busy is not None and hasattr(cf_busy, 'assert_not_production_path'):
+        cf_busy.assert_not_production_path(path, op='watchdog_write')
+    elif 'unittest' in sys.modules or 'pytest' in sys.modules or os.environ.get('CFDATA_FORBID_PROD_PATHS') == '1':
+        p_str = Path(os.path.abspath(str(path))).as_posix()
+        for pref in ('/var/lib/cf-haproxy', '/etc/haproxy', '/etc/cf-haproxy', '/run/lock/cf-haproxy'):
+            if p_str == pref or p_str.startswith(pref):
+                raise AssertionError(f'FORBIDDEN production path write during test execution: {path}')
+
+
 def atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    _guard_not_prod_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
@@ -155,13 +202,25 @@ def probe_node(ip: str, port: int) -> dict:
         'curl', '-4',
         '--resolve', f'speed.cloudflare.com:{port}:{ip}',
         '-o', '/dev/null', '-sS',
-        '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total} %header{cf-mitigated}',
+        '-w', '%{http_code} %{speed_download} %{size_download} %{time_starttransfer} %{time_total} %header{cf-mitigated} __PRE__:%{time_pretransfer}',
         '--connect-timeout', '3',
         '--max-time', max_time,
         url,
     ]
+    task_start = round(time.time(), 3)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
-    parts = p.stdout.strip().split()
+    task_end = round(max(task_start, time.time()), 3)
+    raw_parts = p.stdout.strip().split()
+    pretransfer_sec = None
+    parts = []
+    for tok in raw_parts:
+        if tok.startswith('__PRE__:'):
+            try:
+                pretransfer_sec = float(tok.split(':', 1)[1])
+            except ValueError:
+                pretransfer_sec = None
+        else:
+            parts.append(tok)
     code, app_bps, size_bytes, ttfb_sec, total_sec = 0, 0.0, 0, 0.0, 0.0
     if len(parts) >= 5:
         try:
@@ -180,6 +239,16 @@ def probe_node(ip: str, port: int) -> dict:
     is_challenge = (p.returncode == 0 and code == 403 and parts[5:] == ['challenge'])
     is_plain_403 = (p.returncode == 0 and code == 403 and not is_challenge)
     is_partial = (code == 200 and (p.returncode != 0 or size_bytes < size))
+    has_wire_transfer = (code > 0 or size_bytes > 0 or (pretransfer_sec is not None and pretransfer_sec > 0.0))
+    dl_start = None
+    dl_end = None
+    fb_ts = None
+    if has_wire_transfer:
+        offset_pre = pretransfer_sec if (pretransfer_sec is not None and pretransfer_sec >= 0.0) else 0.0
+        dl_start = round(min(task_end, task_start + offset_pre), 3)
+        dl_end = round(max(dl_start, min(task_end, task_start + total_sec) if total_sec > 0 else task_end), 3)
+        if ttfb_sec > 0.0:
+            fb_ts = round(min(dl_end, task_start + ttfb_sec), 3)
     return {
         'rc': p.returncode,
         'httpCode': code,
@@ -193,14 +262,228 @@ def probe_node(ip: str, port: int) -> dict:
         'sizeBytes': size_bytes,
         'ttfbSec': round(ttfb_sec, 3),
         'totalSec': round(total_sec, 3),
+        'taskStartTs': task_start,
+        'taskEndTs': task_end,
+        'dlStartTs': dl_start,
+        'firstByteTs': fb_ts,
+        'dlEndTs': dl_end,
         'err': p.stderr.strip() if p.returncode else '',
     }
 
 
-def measured(node, status):
+def _ledger_dir() -> Path:
+    """Resolve runtime state directory for watchdog ledger & active beacon.
+    Follows STATE_FILE.parent so unit tests overriding w.STATE_FILE never touch /var/lib/cf-haproxy,
+    and asserts against production path writes during test execution."""
+    target = STATE_FILE.parent if STATE_FILE is not None else DIR
+    _guard_not_prod_path(target)
+    return target
+
+
+def _write_fallback_ledger_anomaly(reason: str) -> None:
+    """Record accounting degradation loudly when cf_busy is missing or broken so missing ledger
+    can NEVER be mistaken for silent zero-overlap healthy operation."""
+    ts = round(time.time(), 3)
+    target_dir = _ledger_dir()
+    path = target_dir / 'download-ledger-anomaly.json'
+    payload = {
+        'healthy': False,
+        'firstAnomalyTs': ts,
+        'lastAnomalyTs': ts,
+        'dropCount': 1,
+        'reasons': [reason],
+    }
+    try:
+        if path.is_file():
+            prev = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(prev, dict):
+                reasons = list(prev.get('reasons') or [])
+                if reason not in reasons:
+                    reasons.append(reason)
+                payload['firstAnomalyTs'] = prev.get('firstAnomalyTs') or ts
+                payload['dropCount'] = int(prev.get('dropCount') or 0) + 1
+                payload['reasons'] = reasons[-32:]
+        atomic(path, json.dumps(payload, separators=(',', ':')) + '\n', 0o644)
+    except AssertionError:
+        raise
+    except Exception:
+        pass
+
+
+def check_dependencies() -> dict:
+    curl_bin = shutil.which('curl')
+    cf_busy_file = getattr(cf_busy, '__file__', None) if cf_busy is not None else None
+    errors = []
+    if cf_busy is None or CF_BUSY_IMPORT_ERROR:
+        errors.append(f'cf_busy_unavailable:{CF_BUSY_IMPORT_ERROR or "not_imported"}')
+    if not curl_bin:
+        errors.append('curl_binary_missing')
+    for mod_name, mod_obj in (('cf_stability', cf_stability), ('cf_challenge', cf_challenge)):
+        if mod_obj is None:
+            errors.append(f'{mod_name}_missing')
+    return {
+        'ok': len(errors) == 0,
+        'pythonVersion': sys.version.split()[0],
+        'searchPaths': [str(p) for p in _CAND_SEARCH_DIRS],
+        'cfBusyLoaded': cf_busy is not None,
+        'cfBusyPath': str(cf_busy_file) if cf_busy_file else None,
+        'cfBusyImportError': CF_BUSY_IMPORT_ERROR,
+        'curlPath': curl_bin,
+        'errors': errors,
+    }
+
+
+def _record_watchdog_probe_ledger(
+    category: str,
+    node: dict,
+    probe: dict,
+    source_gen: int,
+    round_index: int = 1,
+) -> None:
+    if not isinstance(probe, dict):
+        return
+    if cf_busy is None:
+        _write_fallback_ledger_anomaly(f'cf_busy_unavailable:{CF_BUSY_IMPORT_ERROR or "import_failed"}')
+        return
+    now_f = round(time.time(), 3)
+    t_s = float(probe.get('taskStartTs') or now_f)
+    t_e = float(probe.get('taskEndTs') or max(t_s, now_f))
+    req_b = int(probe.get('expectedBytes') or 0)
+    rx_b = int(probe.get('sizeBytes') or 0)
+    code = int(probe.get('httpCode') or 0)
+    rc = int(probe.get('rc') or 0)
+    dl_s = probe.get('dlStartTs')
+    dl_e = probe.get('dlEndTs')
+    fb_ts = probe.get('firstByteTs')
+    if dl_s is None and (code > 0 or rx_b > 0):
+        tot = float(probe.get('totalSec') or 0.0)
+        dl_e = t_e
+        dl_s = round(max(t_s, t_e - tot), 3) if tot > 0 else t_s
+
+    if probe.get('challenge'):
+        st, reason = 'http_403_challenge', 'http_403_cf_challenge'
+    elif probe.get('http403') or code == 403:
+        st, reason = 'http_403_plain', 'http_403_non_challenge'
+    elif probe.get('partial') or (code == 200 and (rc != 0 or (req_b > 0 and rx_b < req_b))):
+        st, reason = 'partial', f'curl_rc_{rc}_partial_{rx_b}_of_{req_b}'
+    elif rc == 0 and code == 200:
+        st, reason = 'ok', ''
+    elif rc == 28:
+        st, reason = 'timeout', f'curl_rc_28_timeout'
+    elif code > 0:
+        st, reason = 'http_error', f'http_{code}_rc_{rc}'
+    else:
+        st, reason = 'connect_failed', f'curl_rc_{rc}'
+
+    try:
+        cf_busy.append_download_record(
+            _ledger_dir(),
+            category=category,
+            task_start_ts=t_s,
+            task_end_ts=t_e,
+            download_start_ts=dl_s,
+            first_byte_ts=fb_ts,
+            download_end_ts=dl_e,
+            requested_bytes=req_b,
+            received_bytes=rx_b,
+            http_status=code,
+            exit_code=rc,
+            status=st,
+            failure_reason=reason,
+            preempted=False,
+            endpoint=node.get('endpoint'),
+            slot_name=str(node.get('name') or ''),
+            generation=source_gen,
+            round_index=round_index,
+            host_scope='proxy',
+            also_record_window=(dl_s is not None and dl_e is not None),
+            lock_wait=0.35,
+            non_blocking_fault_safe=True,
+        )
+    except AssertionError:
+        raise
+    except Exception as exc:
+        _write_fallback_ledger_anomaly(f'watchdog_ledger_error:{type(exc).__name__}')
+
+
+def _record_challenge_check_ledger(
+    category: str,
+    node: dict,
+    check: dict,
+    source_gen: int,
+) -> None:
+    if not isinstance(check, dict):
+        return
+    if cf_busy is None:
+        _write_fallback_ledger_anomaly(f'cf_busy_unavailable:{CF_BUSY_IMPORT_ERROR or "import_failed"}')
+        return
+    now_f = round(time.time(), 3)
+    t_s = float(check.get('taskStartTs') or now_f)
+    t_e = float(check.get('taskEndTs') or max(t_s, now_f))
+    out = str(check.get('outcome') or 'unavailable')
+    dl_s = check.get('dlStartTs')
+    dl_e = check.get('dlEndTs')
+    if dl_s is None and out in ('fast', 'usable', 'slow') and check.get('seconds'):
+        dl_e = float(check.get('checkedAt') or t_e)
+        dl_s = round(max(t_s, dl_e - float(check['seconds'])), 3)
+    fb_ts = (round(float(dl_s) + float(check['ttfbSec']), 3)
+             if (dl_s is not None and check.get('ttfbSec')) else None)
+    rx_b = int(check.get('receivedBytes') if check.get('receivedBytes') is not None
+               else (10_000_000 if out in ('fast', 'usable', 'slow') else 0))
+    http_st = int(check.get('httpStatus') if check.get('httpStatus') is not None
+                  else (206 if out in ('fast', 'usable', 'slow') else 0))
+    st = 'ok' if out in ('fast', 'usable', 'slow') else out
+    reason = '' if st == 'ok' else str(check.get('failureReason') or f'challenge_{out}')
+    try:
+        cf_busy.append_download_record(
+            _ledger_dir(),
+            category=category,
+            task_start_ts=t_s,
+            task_end_ts=t_e,
+            download_start_ts=dl_s,
+            first_byte_ts=fb_ts,
+            download_end_ts=dl_e,
+            requested_bytes=10_000_000,
+            received_bytes=rx_b,
+            http_status=http_st,
+            exit_code=0 if st == 'ok' else 1,
+            status=st,
+            failure_reason=reason,
+            preempted=False,
+            endpoint=node.get('endpoint'),
+            slot_name=str(node.get('name') or ''),
+            generation=source_gen,
+            round_index=1,
+            host_scope='proxy',
+            delegated_remote=True,
+            also_record_window=(dl_s is not None and dl_e is not None),
+            lock_wait=0.35,
+            non_blocking_fault_safe=True,
+        )
+    except AssertionError:
+        raise
+    except Exception as exc:
+        _write_fallback_ledger_anomaly(f'challenge_ledger_error:{type(exc).__name__}')
+
+
+def measured(node, status, category='watchdog-direct', round_index=1):
+    source_gen = int((status or {}).get('sourceGeneratedAt') or 0)
+    t0 = round(time.time(), 3)
     probe = probe_node(node['ip'], node['port'])
+    t1 = round(max(t0, time.time()), 3)
+    if isinstance(probe, dict):
+        probe.setdefault('taskStartTs', t0)
+        probe.setdefault('taskEndTs', t1)
+    _record_watchdog_probe_ledger(category, node, probe, source_gen, round_index=round_index)
     if cf_challenge.fallback(probe):
-        probe['challengeCheck'] = cf_challenge.measure(status, node['endpoint'])
+        c_t0 = round(time.time(), 3)
+        chk = cf_challenge.measure(status, node['endpoint'])
+        c_t1 = round(max(c_t0, time.time()), 3)
+        if isinstance(chk, dict):
+            chk.setdefault('taskStartTs', c_t0)
+            chk.setdefault('taskEndTs', c_t1)
+        probe['challengeCheck'] = chk
+        _record_challenge_check_ledger('fault-check-403', node, chk, source_gen)
     return probe
 
 
@@ -336,7 +619,13 @@ def official_proxy_verify(node: dict, status: dict, proof, retry_probe: dict) ->
     if not (direct_complete(retry_probe, MIN_BYTES)
             and OFFICIAL_VERIFY_FLOOR_BPS <= float(retry_probe.get('pureSpeedBps') or 0.0) < TRIP_MIN_SPEED):
         return False
+    c_t0 = round(time.time(), 3)
     check = cf_challenge.measure(status, node['endpoint'])
+    c_t1 = round(max(c_t0, time.time()), 3)
+    if isinstance(check, dict):
+        check.setdefault('taskStartTs', c_t0)
+        check.setdefault('taskEndTs', c_t1)
+    _record_challenge_check_ledger('watchdog-proxy-verify', node, check, int((status or {}).get('sourceGeneratedAt') or 0))
     retry_probe['proxyVerify'] = check
     return challenge_passes_speed(check, TRIP_MIN_SPEED)
 
@@ -399,12 +688,66 @@ def choose_backup(state, active, best, now):
 
 
 def main() -> int:
-    DIR.mkdir(parents=True, exist_ok=True)
+    if '--check-deps' in sys.argv:
+        dep = check_dependencies()
+        print(json.dumps(dep, indent=2), flush=True)
+        return 0 if dep['ok'] else 1
+    target_dir = _ledger_dir()
+    _guard_not_prod_path(DIR)
+    _guard_not_prod_path(STATE_FILE)
+    _guard_not_prod_path(REPORT_FILE)
+    _guard_not_prod_path(LOCK_FILE)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ep_self = Path(_SELF_FILE).resolve() if _SELF_FILE and Path(_SELF_FILE).is_file() else None
     with LOCK_FILE.open('w') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
+        pass_id = f'{os.getpid()}-{time.time():.6f}'
+        if cf_busy is None:
+            print(f'[ERROR] cf_busy import failed ({CF_BUSY_IMPORT_ERROR}); proxy download ledger accounting degraded', file=sys.stderr)
+            _write_fallback_ledger_anomaly(f'cf_busy_unavailable:{CF_BUSY_IMPORT_ERROR or "import_failed"}')
+        else:
+            try:
+                cf_busy.set_watchdog_active(target_dir, pass_id, ttl=90.0)
+                cf_busy.init_or_touch_ledger_source(
+                    target_dir,
+                    host_scope='proxy',
+                    sources=('watchdog',),
+                    entrypoint_path=ep_self,
+                    lock_wait=0.25,
+                )
+            except AssertionError:
+                raise
+            except Exception as exc:
+                _write_fallback_ledger_anomaly(f'watchdog_start_touch_error:{type(exc).__name__}')
+        try:
+            return _run_watchdog_pass()
+        finally:
+            if cf_busy is not None:
+                try:
+                    cf_busy.init_or_touch_ledger_source(
+                        _ledger_dir(),
+                        host_scope='proxy',
+                        sources=('watchdog',),
+                        entrypoint_path=ep_self,
+                        lock_wait=0.25,
+                    )
+                except AssertionError:
+                    raise
+                except Exception:
+                    pass
+                try:
+                    cf_busy.clear_watchdog_active(_ledger_dir(), pass_id)
+                except AssertionError:
+                    raise
+                except Exception:
+                    pass
+
+
+def _run_watchdog_pass() -> int:
+    if True:
 
         config_stat = CONFIG.stat()
         primaries, ipv4_backups, other_backups = parse_backend_servers(CONFIG.read_text())
@@ -454,7 +797,7 @@ def main() -> int:
                 return RECOVER_MIN_SPEED
             bname = incumbent_bk['name']
             if bname not in cached_bk_probes:
-                cached_bk_probes[bname] = measured(incumbent_bk, status)
+                cached_bk_probes[bname] = measured(incumbent_bk, status, category='watchdog-backup', round_index=1)
             bp = cached_bk_probes[bname]
             if not is_usable(bp):
                 return RECOVER_MIN_SPEED
@@ -494,7 +837,7 @@ def main() -> int:
             retry_probe = None
 
             if st_before.startswith('UP'):
-                probe = measured(n, status)
+                probe = measured(n, status, category='watchdog-direct', round_index=1)
                 if is_pass(probe, TRIP_MIN_SPEED):
                     nst['tripped_by_watchdog'] = False
                     nst['yielded_by_watchdog'] = False
@@ -506,7 +849,7 @@ def main() -> int:
                     plan = 'keep_up'
                 else:
                     time.sleep(2)
-                    retry_probe = measured(n, status)
+                    retry_probe = measured(n, status, category='watchdog-retry', round_index=2)
                     if is_pass(retry_probe, TRIP_MIN_SPEED):
                         nst['tripped_by_watchdog'] = False
                         nst['yielded_by_watchdog'] = False
@@ -531,7 +874,7 @@ def main() -> int:
                     else:
                         plan = 'want_trip'
             elif owns_maint(name, st_before):
-                probe = measured(n, status)
+                probe = measured(n, status, category='watchdog-direct', round_index=1)
                 prev_obs = nst.get('recover_observed')
                 prev_passes = int(nst.get('recover_passes') or 0)
                 # Consecutive check: if recover_observed was recorded, enforce max_recover_gap;
@@ -673,7 +1016,7 @@ def main() -> int:
                     if bname in cached_bk_probes:
                         bprobe = cached_bk_probes[bname]
                     else:
-                        bprobe = measured(b, status) if bst.startswith('UP') or managed else None
+                        bprobe = measured(b, status, category='watchdog-backup', round_index=1) if bst.startswith('UP') or managed else None
                     backup_results.append({
                         'name': bname,
                         'endpoint': b['endpoint'],
@@ -953,6 +1296,8 @@ def main() -> int:
             'schema': 1,
             'ok': True,
             'historyOK': history_ok,
+            'ledgerAccountingHealthy': (cf_busy is not None and CF_BUSY_IMPORT_ERROR is None),
+            'ledgerAccountingError': CF_BUSY_IMPORT_ERROR,
             'peak': cf_stability.peak(observed),
             'sourceGeneratedAt': source_gen,
             'checkedAt': now_iso,

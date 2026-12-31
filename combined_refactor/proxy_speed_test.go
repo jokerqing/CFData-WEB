@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -529,5 +531,418 @@ func TestSlotDeduplicationMonotonicGenerationFaultPreemptionAndScheduleRecovery(
 	}
 	if !preempted.Load() {
 		t.Fatal("expected preempted=true")
+	}
+}
+
+func TestUnifiedDownloadLedger72hRetentionPreemptedHalfTransferAndHashParity(t *testing.T) {
+	leaseDir := t.TempDir()
+	t.Setenv("CFDATA_LEASE_DIR", leaseDir)
+
+	// 1) Exceed old 96-record and 2-hour limits: write 140 records across 18 hours, including preempted half-transfers
+	baseTs := 1798560000.125
+	for i := 1; i <= 140; i++ {
+		tStart := baseTs + float64(i)*450.0
+		dlStart := tStart + 0.350
+		fbTs := dlStart + 0.420
+		dlEnd := dlStart + 2.850
+		tEnd := dlEnd + 0.020
+		isPre := (i == 42 || i == 105)
+		st := "ok"
+		rsn := ""
+		rx := int64(50_000_000)
+		if isPre {
+			st = "preempted"
+			rsn = "preempted_by_fault_priority"
+			rx = 14_250_000
+		}
+		appendProxyDownloadLedger(proxyLedgerWriteArgs{
+			Category:        "nsb-scan",
+			RoundIndex:      (i % 3) + 1,
+			TaskStartTs:     tStart,
+			TaskEndTs:       tEnd,
+			DownloadStartTs: &dlStart,
+			FirstByteTs:     &fbTs,
+			DownloadEndTs:   &dlEnd,
+			RequestedBytes:  50_000_000,
+			ReceivedBytes:   rx,
+			HTTPStatus:      206,
+			ExitCode:        boolToExitCode(isPre),
+			Status:          st,
+			FailureReason:   rsn,
+			Preempted:       isPre,
+			Endpoint:        fmt.Sprintf("198.51.100.%d:443", (i%50)+1),
+			Generation:      1798570253,
+			ScheduleSlot:    "2026-12-30 02:30",
+		})
+	}
+
+	metaRaw, err := os.ReadFile(filepath.Join(leaseDir, "download-ledger-meta.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta proxyLedgerMeta
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.LastSeq != 140 || meta.FirstRetainedSeq != 1 || meta.RetainedCount != 140 || meta.EvictedByAgeCount != 0 || meta.EvictedByCapCount != 0 {
+		t.Fatalf("expected all 140 records across 18h retained without 96/2h eviction, got meta=%+v", meta)
+	}
+
+	ledgerRaw, err := os.ReadFile(filepath.Join(leaseDir, "download-ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify zero raw endpoint IPs or raw numeric generation leaked into ledger
+	if strings.Contains(string(ledgerRaw), "198.51.100.") || strings.Contains(string(ledgerRaw), "1798570253") {
+		t.Fatal("raw endpoint IP or raw numeric generation leaked into download-ledger.jsonl")
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(ledgerRaw)), "\n")
+	if len(lines) != 140 {
+		t.Fatalf("expected 140 JSONL lines, got %d", len(lines))
+	}
+	prevH := "GENESIS"
+	preemptCount := 0
+	for idx, ln := range lines {
+		var r proxyLedgerRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatalf("line %d unmarshal: %v", idx, err)
+		}
+		if r.Seq != idx+1 || r.PrevHash != prevH || r.RecordHash != computeProxyLedgerRecordHash(r) {
+			t.Fatalf("hash chain or seq broken at %d: %+v (expected prev=%s)", idx+1, r, prevH)
+		}
+		if r.DownloadStartTs == nil || r.DownloadEndTs == nil || !(*r.DownloadStartTs > r.TaskStartTs && *r.DownloadEndTs < r.TaskEndTs) {
+			t.Fatalf("expected distinct taskStart..taskEnd vs downloadStart..downloadEnd at seq=%d: %+v", r.Seq, r)
+		}
+		if r.Preempted {
+			preemptCount++
+			if r.Status != "preempted" || r.ReceivedBytes != 14_250_000 || r.RequestedBytes != 50_000_000 {
+				t.Fatalf("unexpected preempted half-transfer fields: %+v", r)
+			}
+		}
+		prevH = r.RecordHash
+	}
+	if preemptCount != 2 {
+		t.Fatalf("expected 2 preempted half-transfers recorded, got %d", preemptCount)
+	}
+}
+
+func TestProxyLedgerConcurrencyCrashRecoveryDuplicateSeqLockTimeoutAndNonBlockingFaultCheck(t *testing.T) {
+	leaseDir := t.TempDir()
+	t.Setenv("CFDATA_LEASE_DIR", leaseDir)
+
+	// 1. Concurrent appends from 12 goroutines x 5 records = 60 records -> zero duplicate seq, unbroken hash chain
+	const workers = 12
+	const perWorker = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*perWorker)
+	baseTs := 1798630000.0
+	for w := 0; w < workers; w++ {
+		wIdx := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				ts := baseTs + float64(wIdx*10+j)
+				ds := ts + 0.100
+				de := ts + 0.850
+				if err := appendProxyDownloadLedgerWithWait(proxyLedgerWriteArgs{
+					Category:        "nsb-scan",
+					RoundIndex:      (j % 3) + 1,
+					TaskStartTs:     ts,
+					TaskEndTs:       ts + 0.900,
+					DownloadStartTs: &ds,
+					DownloadEndTs:   &de,
+					RequestedBytes:  50_000_000,
+					ReceivedBytes:   50_000_000,
+					HTTPStatus:      206,
+					ExitCode:        0,
+					Status:          "ok",
+					Endpoint:        fmt.Sprintf("198.51.100.%d:443", wIdx+1),
+					Generation:      1798630938,
+					ScheduleSlot:    "2026-12-30 19:25",
+				}, 3*time.Second); err != nil {
+					errCh <- err
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ledger append error: %v", err)
+	}
+
+	ledgerPath := filepath.Join(leaseDir, "download-ledger.jsonl")
+	metaPath := filepath.Join(leaseDir, "download-ledger-meta.json")
+	readMeta := func() proxyLedgerMeta {
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			t.Fatalf("read meta: %v", err)
+		}
+		var m proxyLedgerMeta
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		return m
+	}
+
+	m60 := readMeta()
+	if m60.LastSeq != 60 || !m60.CollectorHealthy || m60.DuplicateSeqConflictCount != 0 {
+		t.Fatalf("unexpected post-concurrency meta: %+v", m60)
+	}
+
+	// 2. Simulate crash AFTER download-ledger.jsonl append/fsync BEFORE download-ledger-meta.json update (metadata lag!)
+	lagRec := proxyLedgerRecord{
+		Schema:         1,
+		Seq:            61,
+		PrevHash:       m60.LastHash,
+		HostScope:      "measurement",
+		Category:       "hk-watch",
+		RoundIndex:     1,
+		TaskStartTs:    baseTs + 500.0,
+		TaskEndTs:      baseTs + 502.0,
+		RequestedBytes: 50_000_000,
+		ReceivedBytes:  50_000_000,
+		HTTPStatus:     206,
+		ExitCode:       0,
+		Status:         "ok",
+		AnonEndpoint:   anonProxyEndpoint("198.51.100.77:443"),
+		AnonGen:        anonProxyGeneration(1798630938),
+	}
+	lagRec.RecordHash = computeProxyLedgerRecordHash(lagRec)
+	lagBytes, _ := json.Marshal(lagRec)
+	fLag, err := os.OpenFile(ledgerPath, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fLag.Write(append(lagBytes, '\n'))
+	_ = fLag.Close()
+	// Note: meta.json STILL says LastSeq=60! Next append MUST recover seq=61 and write seq=62 (NO duplicate seq=61!)
+	if err := appendProxyDownloadLedgerWithWait(proxyLedgerWriteArgs{
+		Category:       "retest",
+		RoundIndex:     1,
+		TaskStartTs:    baseTs + 510.0,
+		TaskEndTs:      baseTs + 511.5,
+		RequestedBytes: 10_000_000,
+		ReceivedBytes:  10_000_000,
+		HTTPStatus:     206,
+		Status:         "ok",
+		Endpoint:       "198.51.100.78:443",
+		Generation:     1798630938,
+	}, 2*time.Second); err != nil {
+		t.Fatalf("append after meta lag failed: %v", err)
+	}
+	m62 := readMeta()
+	if m62.LastSeq != 62 || m62.RecoveredMetaLagCount < 1 || !m62.CollectorHealthy {
+		t.Fatalf("expected LastSeq=62 & RecoveredMetaLagCount>=1 & CollectorHealthy=true, got %+v", m62)
+	}
+
+	// 3. Simulate torn trailing bytes (interrupted mid-write without '\n') -> truncated cleanly, next record gets seq=63
+	fTorn, err := os.OpenFile(ledgerPath, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fTorn.Write([]byte(`{"schema":1,"seq":63,"prevHash":"torn_incomplete_json`))
+	_ = fTorn.Close()
+	if err := appendProxyDownloadLedgerWithWait(proxyLedgerWriteArgs{
+		Category:       "fault-check-403",
+		RoundIndex:     1,
+		TaskStartTs:    baseTs + 520.0,
+		TaskEndTs:      baseTs + 521.2,
+		RequestedBytes: 10_000_000,
+		ReceivedBytes:  10_000_000,
+		HTTPStatus:     206,
+		Status:         "ok",
+		Endpoint:       "198.51.100.79:443",
+		Generation:     1798630938,
+	}, 2*time.Second); err != nil {
+		t.Fatalf("append after torn tail failed: %v", err)
+	}
+	m63 := readMeta()
+	if m63.LastSeq != 63 || m63.TornTailRecoveredCount < 1 || !m63.CollectorHealthy {
+		t.Fatalf("expected clean torn-tail recovery at seq=63, got %+v", m63)
+	}
+
+	// Verify all 63 persisted lines have unique contiguous seq 1..63 and unbroken hash chain
+	raw63, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines63 := strings.Split(strings.TrimSpace(string(raw63)), "\n")
+	if len(lines63) != 63 {
+		t.Fatalf("expected 63 valid lines after crash & torn-tail recovery, got %d", len(lines63))
+	}
+	prevH := "GENESIS"
+	for idx, ln := range lines63 {
+		var r proxyLedgerRecord
+		if err := json.Unmarshal([]byte(ln), &r); err != nil {
+			t.Fatalf("line %d invalid JSON: %v", idx+1, err)
+		}
+		if r.Seq != idx+1 || r.PrevHash != prevH || r.RecordHash != computeProxyLedgerRecordHash(r) {
+			t.Fatalf("broken chain at seq=%d: %+v", idx+1, r)
+		}
+		prevH = r.RecordHash
+	}
+
+	// 4. Lock acquisition timeout MUST refuse to enter critical section unlocked, write anomaly sidecar,
+	//    AND non-blocking appendProxyDownloadLedger MUST NOT block fault protection!
+	sizeBeforeLockTest := len(raw63)
+	unlockHold, err := acquireOSFileLock(filepath.Join(leaseDir, ".arbitrator.lock"), 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("failed to hold lock for timeout test: %v", err)
+	}
+	lockErr := appendProxyDownloadLedgerWithWait(proxyLedgerWriteArgs{
+		Category:       "nsb-scan",
+		RoundIndex:     1,
+		TaskStartTs:    baseTs + 530.0,
+		TaskEndTs:      baseTs + 531.0,
+		RequestedBytes: 50_000_000,
+		ReceivedBytes:  50_000_000,
+		HTTPStatus:     206,
+		Status:         "ok",
+		Endpoint:       "198.51.100.80:443",
+	}, 35*time.Millisecond)
+	if !errors.Is(lockErr, errExclusiveLockTimeout) {
+		unlockHold()
+		t.Fatalf("expected errExclusiveLockTimeout, got %v", lockErr)
+	}
+	stLocked, _ := os.Stat(ledgerPath)
+	if int(stLocked.Size()) != sizeBeforeLockTest {
+		unlockHold()
+		t.Fatalf("CRITICAL: ledger file was modified unlocked during lock timeout (%d -> %d)", sizeBeforeLockTest, stLocked.Size())
+	}
+	if _, anomErr := os.Stat(filepath.Join(leaseDir, "download-ledger-anomaly.json")); anomErr != nil {
+		unlockHold()
+		t.Fatalf("expected download-ledger-anomaly.json sidecar on lock timeout: %v", anomErr)
+	}
+	unlockHold()
+
+	// 5. Inject content-differing duplicate seq=63 + corrupt JSON line -> MUST flag CollectorHealthy=false!
+	conflictRec := lagRec
+	conflictRec.Seq = 63
+	conflictRec.ReceivedBytes = 12_345_678
+	conflictRec.RecordHash = computeProxyLedgerRecordHash(conflictRec)
+	cBytes, _ := json.Marshal(conflictRec)
+	fBad, err := os.OpenFile(ledgerPath, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fBad.Write(append(cBytes, '\n'))
+	_, _ = fBad.Write([]byte("{corrupt_mid_line_json\n"))
+	_ = fBad.Close()
+
+	_ = touchProxyLedgerWatermark([]string{"nsb-scan"}, baseTs+600.0, 2*time.Second)
+	mBad := readMeta()
+	if mBad.CollectorHealthy || mBad.DuplicateSeqConflictCount < 1 || mBad.CorruptDroppedCount < 1 {
+		t.Fatalf("expected CollectorHealthy=false with duplicate seq conflict and corrupt count, got %+v", mBad)
+	}
+}
+
+func TestRound3ProductionPathGuardPanicsInTests(t *testing.T) {
+	for _, prodDir := range []string{
+		"/var/lib/cf-haproxy",
+		"/opt/cfdata/runtime/.cfdata-leases",
+		"/var/lib/cfdata-retest",
+		"/etc/haproxy",
+		"/run/lock/cf-haproxy-watchdog.lock",
+	} {
+		func(p string) {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("expected panic when Go test attempts to write production path %s", p)
+				}
+				if !strings.Contains(fmt.Sprint(r), "FORBIDDEN production path write") {
+					t.Fatalf("unexpected panic message for %s: %v", p, r)
+				}
+			}()
+			t.Setenv("CFDATA_LEASE_DIR", p)
+			_ = touchProxyLedgerWatermark([]string{"nsb-scan"}, 1798600000.0, 100*time.Millisecond)
+		}(prodDir)
+	}
+}
+
+func TestRound3ProductionHeartbeatWiringOutageIntervalsAndRuntimeParity(t *testing.T) {
+	leaseDir := t.TempDir()
+	t.Setenv("CFDATA_LEASE_DIR", leaseDir)
+	rtDir := t.TempDir()
+
+	// Stage 4 unified co-installed binaries sharing one identical SHA-256
+	unifiedPayload := []byte("unified-cfdata-v42-test-binary-payload")
+	for _, binName := range []string{"cfdata", "cfdata-hk-watch", "cfdata-retest", "cfdata-challenge"} {
+		if err := os.WriteFile(filepath.Join(rtDir, binName), unifiedPayload, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t0 := 1798600000.0
+	allSrcs := []string{"nsb-scan", "hk-watch", "retest", "fault-check-403"}
+	if err := touchProxyLedgerWatermarkInRuntime(allSrcs, rtDir, t0, time.Second); err != nil {
+		t.Fatalf("initial runtime heartbeat failed: %v", err)
+	}
+
+	readMeta := func() proxyLedgerMeta {
+		raw, err := os.ReadFile(filepath.Join(leaseDir, "download-ledger-meta.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m proxyLedgerMeta
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	m0 := readMeta()
+	if m0.Schema != 3 || !m0.CollectorHealthy || len(m0.OutageIntervals) != 0 {
+		t.Fatalf("unexpected initial meta: %+v", m0)
+	}
+	for _, src := range allSrcs {
+		si, ok := m0.Sources[src]
+		if !ok || !si.EntrypointVerified || !si.Healthy || si.LastHeartbeatTs != t0 {
+			t.Fatalf("expected verified source %s at t0, got %+v", src, si)
+		}
+	}
+
+	// Simulate 2-hour (7200s) collection outage followed by partial recovery of nsb-scan ONLY
+	tRecover := t0 + 7200.0
+	if err := touchProxyLedgerWatermarkInRuntime([]string{"nsb-scan"}, rtDir, tRecover, time.Second); err != nil {
+		t.Fatalf("partial recovery heartbeat failed: %v", err)
+	}
+	mOut := readMeta()
+	if mOut.MaxObservedHeartbeatGapSec != 7200.0 || len(mOut.OutageIntervals) != 1 {
+		t.Fatalf("expected 7200s outage interval recorded, got gap=%v intervals=%+v", mOut.MaxObservedHeartbeatGapSec, mOut.OutageIntervals)
+	}
+	if mOut.ContinuousSinceTs == nil || *mOut.ContinuousSinceTs != tRecover {
+		t.Fatalf("expected ContinuousSinceTs advanced to %v after 2h outage, got %v", tRecover, mOut.ContinuousSinceTs)
+	}
+	if mOut.Sources["hk-watch"].LastHeartbeatTs != t0 {
+		t.Fatalf("expected unrecovered hk-watch LastHeartbeatTs to stay at %v, got %v", t0, mOut.Sources["hk-watch"].LastHeartbeatTs)
+	}
+
+	// Simulate binary version skew on cfdata-hk-watch (stale binary left behind during upgrade)
+	if err := os.WriteFile(filepath.Join(rtDir, "cfdata-hk-watch"), []byte("OLD-STALE-HK-WATCH-BINARY"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := touchProxyLedgerWatermarkInRuntime(allSrcs, rtDir, tRecover+60.0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mSkew := readMeta()
+	hkSkew := mSkew.Sources["hk-watch"]
+	if hkSkew.EntrypointVerified || hkSkew.Healthy || hkSkew.LastHeartbeatTs != t0 {
+		t.Fatalf("expected skewed cfdata-hk-watch to fail entrypoint verification without advancing heartbeat, got %+v", hkSkew)
+	}
+
+	// Also verify production scheduler helper heartbeatMeasurementLedger & runProbe wire into download-ledger-meta.json
+	heartbeatMeasurementLedger(time.Unix(int64(tRecover+120), 0))
+	t.Setenv("CFDATA_PROBE_ROLE", "retest")
+	_ = runProbe(strings.NewReader("198.51.100.10:443\n"), &strings.Builder{}, 10_000_000, false)
+	mProd := readMeta()
+	if mProd.Sources["nsb-scan"].LastHeartbeatTs < tRecover+120.0 {
+		t.Fatalf("expected heartbeatMeasurementLedger to advance nsb-scan heartbeat, got %v", mProd.Sources["nsb-scan"].LastHeartbeatTs)
+	}
+	if mProd.Sources["retest"].LastHeartbeatTs <= tRecover+60.0 {
+		t.Fatalf("expected production runProbe(retest) to touch retest heartbeat, got %v", mProd.Sources["retest"].LastHeartbeatTs)
 	}
 }

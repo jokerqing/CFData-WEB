@@ -232,10 +232,13 @@ def export(runtime, trial=False):
 
 def run_challenge_exec(runtime, ep, extra_env=None):
     local_bin = os.environ.get('CFDATA_CHALLENGE_BIN')
+    gen_env = (extra_env or {}).get('CFDATA_GENERATION', '0')
     cmd = ([local_bin, '--challenge-probe'] if local_bin else
            ['docker', 'exec', '-i', '-e', 'CFDATA_PARENT_LEASE=1',
+            '-e', 'CFDATA_PROBE_ROLE=fault-check-403',
+            '-e', f'CFDATA_GENERATION={gen_env}',
             '--user', '65532:65532', 'cfdata', '/app/cfdata-challenge', '--challenge-probe'])
-    env = dict(os.environ)
+    env = dict(os.environ, CFDATA_PROBE_ROLE='fault-check-403')
     if extra_env:
         env.update(extra_env)
     return subprocess.run(cmd, input=ep.encode(), capture_output=True, timeout=14, check=True, env=env)
@@ -259,6 +262,13 @@ def dispatch(runtime, command, published=None):
     except ImportError:
         pass
     if busy_mod is not None:
+        busy_mod.init_or_touch_ledger_source(
+            lease_dir,
+            host_scope='measurement',
+            sources=('fault-check-403',),
+            runtime_dir=runtime if (runtime / 'cfdata-challenge').is_file() else None,
+            lock_wait=0.25,
+        )
         prio_token = busy_mod.request_fault_priority(lease_dir, ttl=18.0)
     try:
         with (runtime / 'cfdata-proxy-quality.json').open('rb') as lock:
@@ -277,17 +287,78 @@ def dispatch(runtime, command, published=None):
             busy_mod.wait_for_background_yield(lease_dir, roles=('retest', 'hk-watch', 'nsb-scan'),
                                                max_wait=0.8, poll=0.03)
             with busy_mod.acquire_lease(lease_dir, 'fault-check', ttl=16.0):
+                pre_seq = int(busy_mod.read_ledger_meta(lease_dir).get('lastSeq') or 0)
                 dl_start = time.time()
-                result = run_challenge_exec(runtime, ep, {'CFDATA_PARENT_LEASE': '1'})
+                try:
+                    result = run_challenge_exec(runtime, ep, {'CFDATA_PARENT_LEASE': '1', 'CFDATA_GENERATION': str(generation)})
+                except Exception as exc:
+                    dl_end = time.time()
+                    if int(busy_mod.read_ledger_meta(lease_dir).get('lastSeq') or 0) == pre_seq:
+                        busy_mod.append_download_record(
+                            lease_dir,
+                            category='fault-check-403',
+                            task_start_ts=dl_start,
+                            task_end_ts=dl_end,
+                            download_start_ts=None,
+                            download_end_ts=None,
+                            requested_bytes=10_000_000,
+                            received_bytes=0,
+                            http_status=0,
+                            exit_code=getattr(exc, 'returncode', 1) or 1,
+                            status='unavailable',
+                            failure_reason='challenge_exec_failed',
+                            endpoint=ep,
+                            generation=int(generation),
+                            host_scope='measurement',
+                            also_record_window=False,
+                        )
+                    raise
                 dl_end = time.time()
-                busy_mod.record_transfer_window(lease_dir, 'fault-check', dl_start, dl_end)
+                row_peek = {}
+                try:
+                    row_peek = json.loads(result.stdout)
+                except Exception:
+                    pass
+                if int(busy_mod.read_ledger_meta(lease_dir).get('lastSeq') or 0) == pre_seq:
+                    rx_b = int(row_peek.get('bytes') or 0)
+                    st_code = int(row_peek.get('status') or 0)
+                    sec_v = float(row_peek.get('seconds') or 0.0)
+                    d_s = float(row_peek['dlStartTs']) if row_peek.get('dlStartTs') else (max(dl_start, dl_end - sec_v) if sec_v > 0 else dl_start)
+                    d_e = float(row_peek['dlEndTs']) if row_peek.get('dlEndTs') else dl_end
+                    fb_v = (d_s + float(row_peek['ttfb'])) if row_peek.get('ttfb') else None
+                    ok_row = (st_code == 206 and rx_b == 10_000_000)
+                    busy_mod.append_download_record(
+                        lease_dir,
+                        category='fault-check-403',
+                        task_start_ts=dl_start,
+                        task_end_ts=dl_end,
+                        download_start_ts=d_s if (rx_b > 0 or st_code > 0) else None,
+                        first_byte_ts=fb_v,
+                        download_end_ts=d_e if (rx_b > 0 or st_code > 0) else None,
+                        requested_bytes=10_000_000,
+                        received_bytes=rx_b,
+                        http_status=st_code,
+                        exit_code=0,
+                        status='ok' if ok_row else 'failed',
+                        failure_reason='' if ok_row else str(row_peek.get('failure') or 'challenge_probe_failed'),
+                        endpoint=ep,
+                        generation=int(generation),
+                        host_scope='measurement',
+                        also_record_window=True,
+                    )
+                else:
+                    busy_mod.record_transfer_window(lease_dir, 'fault-check', dl_start, dl_end)
         else:
             dl_start = time.time()
-            result = run_challenge_exec(runtime, ep)
+            result = run_challenge_exec(runtime, ep, {'CFDATA_GENERATION': str(generation)})
             dl_end = time.time()
         row = json.loads(result.stdout)
+        dl_s_out = row.get('dlStartTs') or dl_start
+        dl_e_out = row.get('dlEndTs') or dl_end
         return json.dumps(dict(generation=int(generation), digest=digest, nonce=nonce,
-                               startedAt=int(dl_start), checkedAt=int(dl_end), row=row)).encode()
+                               startedAt=int(dl_start), checkedAt=int(dl_end),
+                               dlStartTs=round(float(dl_s_out), 3), dlEndTs=round(float(dl_e_out), 3),
+                               row=row)).encode()
     finally:
         if busy_mod is not None:
             busy_mod.clear_fault_priority(lease_dir, prio_token)

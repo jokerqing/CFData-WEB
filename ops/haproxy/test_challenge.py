@@ -20,6 +20,18 @@ class Challenge(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        wd_patch = patch.multiple(
+            watch,
+            DIR=self.root,
+            CONFIG=self.root / 'haproxy.cfg',
+            STATUS_FILE=self.root / 'status.json',
+            STATE_FILE=self.root / 'watchdog-state.json',
+            REPORT_FILE=self.root / 'watchdog.json',
+            LOCK_FILE=self.root / 'watchdog.lock',
+            ADMIN_SOCK=str(self.root / 'admin.sock'),
+        )
+        wd_patch.start()
+        self.addCleanup(wd_patch.stop)
         self.data = manifest()
         self.node = self.data['nodes'][0]
         self.ep = self.node['endpoint']

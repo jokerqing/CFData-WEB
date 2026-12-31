@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"testing"
 	"time"
 )
 
@@ -122,7 +123,11 @@ func observeHK(ctx context.Context, ip string, ws wsProbeConfig) hkSample {
 		dlStart := time.Now()
 		s.StartedAt = dlStart.Unix()
 		release := acquireProxyLease("hk-watch", 70*time.Second)
-		_, msg, enabled = runProxySpeedTestWithMinimum(dlCtx, ip, 443, googleProxySpeedURL, 50)
+		hkLedgerCtx := withProxyLedgerContext(dlCtx, proxyLedgerContext{
+			Category:  "hk-watch",
+			Preempted: &preempted,
+		})
+		_, msg, enabled = runProxySpeedTestWithMinimum(hkLedgerCtx, ip, 443, googleProxySpeedURL, 50)
 		dlEnd := time.Now()
 		stopPreempt()
 		release()
@@ -132,7 +137,9 @@ func observeHK(ctx context.Context, ip string, ws wsProbeConfig) hkSample {
 			continue
 		}
 		s.FinishedAt = max(s.StartedAt, dlEnd.Unix())
-		recordProxyTransferWindow("hk-watch", dlStart, dlEnd)
+		if !enabled {
+			recordProxyTransferWindow("hk-watch", dlStart, dlEnd)
+		}
 		if proxyWindowOverlapped("hk-watch", dlStart, dlEnd) {
 			proxySpeedProofs.Delete(s.Endpoint)
 			s.Overlap = true
@@ -221,6 +228,12 @@ func runHKWatch() error {
 	}
 	if _, enabled, err := loadProxySpeedConfig(); err != nil || !enabled {
 		return fmt.Errorf("proxy unavailable")
+	}
+	if !testing.Testing() || strings.TrimSpace(os.Getenv("CFDATA_LEASE_DIR")) != "" {
+		_ = touchProxyLedgerWatermark([]string{"hk-watch"}, float64(time.Now().UnixMilli())/1000.0, 500*time.Millisecond)
+		defer func() {
+			_ = touchProxyLedgerWatermark([]string{"hk-watch"}, float64(time.Now().UnixMilli())/1000.0, 500*time.Millisecond)
+		}()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

@@ -122,6 +122,7 @@ func loadScheduleRunState(path string) (scheduleRunState, bool) {
 }
 
 func saveScheduleRunState(path string, st scheduleRunState) {
+	assertNotProductionPathInTests(path)
 	st.Schema = 1
 	st.UpdatedAt = time.Now().Unix()
 	st.BinarySHA256 = selfBinarySHA256()
@@ -187,6 +188,7 @@ func updateActiveSchedulePhase(phase string) {
 }
 
 func shutdownScheduler(reason string, timeout time.Duration) {
+	heartbeatMeasurementLedger(time.Now())
 	officialScheduler.mu.Lock()
 	officialScheduler.stopping = true
 	cancel := officialScheduler.activeCancel
@@ -469,6 +471,7 @@ func startScheduler() {
 	officialScheduler.tokenConfigured = scheduledGitHubToken(officialScheduler.config) != ""
 	cfg := officialScheduler.config
 	officialScheduler.mu.Unlock()
+	heartbeatMeasurementLedger(time.Now())
 	fmt.Printf("[schedule] enabled=%v times=%s timezone=%s\n", cfg.Enabled, strings.Join(cfg.Times, ","), schedulerTimezone)
 	if shouldRecover, st := evaluateInterruptedScheduleRecovery(cfg, schedulerBaseDir(), time.Now()); shouldRecover {
 		officialScheduler.mu.Lock()
@@ -480,7 +483,12 @@ func startScheduler() {
 	safeGo("official-scheduler", nil, func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		lastHB := time.Now()
 		for now := range ticker.C {
+			if now.Sub(lastHB) >= 60*time.Second {
+				heartbeatMeasurementLedger(now)
+				lastHB = now
+			}
 			checkScheduledRun(now)
 		}
 	})
@@ -709,5 +717,6 @@ func runScheduledNSBWithContext(ctx context.Context, cfg scheduleConfig, slotKey
 		},
 	}
 	err := runNSBCLI(cliCfg)
+	heartbeatMeasurementLedger(time.Now())
 	return cliCfg.publishedGen, err
 }

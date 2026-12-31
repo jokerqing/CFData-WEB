@@ -50,6 +50,8 @@ def is_cf_official(ep):
 
 
 def save(path, value):
+    if cf_busy is not None and hasattr(cf_busy, 'assert_not_production_path'):
+        cf_busy.assert_not_production_path(path, op='cf_retest_save')
     raw = json.dumps(value, separators=(',', ':'), allow_nan=False)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
@@ -120,29 +122,44 @@ def _is_container_restart_error(returncode: int, stderr_bytes: bytes) -> bool:
     ))
 
 
-def probe(endpoint, size):
+def probe(endpoint, size, generation=0):
     host, port = endpoint.split(':')
     addr = ipaddress.IPv4Address(host)
     if not addr.is_global or addr.is_multicast or not 1 <= int(port) <= 65535:
         raise ValueError('invalid probe destination')
     flag = {10_000_000: '--challenge-probe', 20_000_000: '--candidate-probe'}[size]
     local_bin = os.environ.get('CFDATA_RETEST_BIN')
+    gen_str = str(int(generation or 0))
     cmd = ([local_bin, flag] if local_bin else
            ['docker', 'exec', '-i', '-e', 'CFDATA_PROBE_ROLE=retest',
+            '-e', f'CFDATA_GENERATION={gen_str}',
             '--user', '65532:65532', 'cfdata', '/app/cfdata-retest', flag])
-    env = dict(os.environ, CFDATA_PROBE_ROLE='retest')
+    env = dict(os.environ, CFDATA_PROBE_ROLE='retest', CFDATA_GENERATION=gen_str)
     try:
         p = subprocess.run(cmd, input=endpoint.encode(), timeout=24,
                            capture_output=True, check=False, env=env)
         if p.returncode != 0:
             if _is_container_restart_error(p.returncode, p.stderr):
-                return {'outcome': 'transient_restart'}
-            return {'outcome': 'unavailable'}
+                return {'outcome': 'transient_restart', 'rc': p.returncode}
+            return {'outcome': 'unavailable', 'rc': p.returncode}
         row = json.loads(p.stdout)
         if row.get('preempted') is True:
-            return {'outcome': 'preempted'}
-        if row == dict(status=0, bytes=0, seconds=0, mbps=0):
-            return {'outcome': 'failed'}
+            return {
+                'outcome': 'preempted',
+                'receivedBytes': int(row.get('bytes') or 0),
+                'seconds': float(row.get('seconds') or 0.0),
+                'httpStatus': int(row.get('status') or 0),
+                'dlStartTs': row.get('dlStartTs'),
+                'dlEndTs': row.get('dlEndTs'),
+            }
+        if row == dict(status=0, bytes=0, seconds=0, mbps=0) or (row.get('status') == 0 and row.get('bytes') == 0):
+            return {
+                'outcome': 'failed',
+                'receivedBytes': int(row.get('bytes') or 0),
+                'httpStatus': int(row.get('status') or 0),
+                'dlStartTs': row.get('dlStartTs'),
+                'dlEndTs': row.get('dlEndTs'),
+            }
         if (row['status'] == 206 and row['bytes'] == size
                 and 0 < row['seconds'] <= size * 8 / 1e7
                 and math.isclose(size * 8 / 1e6 / row['seconds'], row['mbps'], rel_tol=1e-6)):
@@ -150,6 +167,10 @@ def probe(endpoint, size):
             out = dict(outcome='ok', status=206, bytes=size,
                        seconds=row['seconds'], mbps=row['mbps'],
                        fullMbps=round(full_mbps, 4))
+            if row.get('dlStartTs'):
+                out['dlStartTs'] = float(row['dlStartTs'])
+            if row.get('dlEndTs'):
+                out['dlEndTs'] = float(row['dlEndTs'])
             ttfb = row.get('ttfb')
             if isinstance(ttfb, (int, float)) and not isinstance(ttfb, bool) and math.isfinite(ttfb) and 0 < ttfb < row['seconds']:
                 out['ttfb'] = round(float(ttfb), 4)
@@ -162,8 +183,16 @@ def probe(endpoint, size):
     return {'outcome': 'unavailable'}
 
 
-def advance(state, manifest, measure=probe, clock=time.time, lease_dir=None):
+def advance(state, manifest, measure=probe, clock=time.time, lease_dir=None, runtime_dir=None):
     """Checkpoint individual checks, surviving mid-retest restarts and fault-check preemption without duplicate publication."""
+    if lease_dir is not None and cf_busy is not None:
+        cf_busy.init_or_touch_ledger_source(
+            lease_dir,
+            host_scope='measurement',
+            sources=('retest',),
+            now_ts=clock(),
+            runtime_dir=runtime_dir,
+        )
     pending = state / 'pending.json'
     active = state / 'active.json'
     generation = int(manifest['generatedAt'])
@@ -205,17 +234,54 @@ def advance(state, manifest, measure=probe, clock=time.time, lease_dir=None):
                         return False
                 retry_key = f'{ep}:{stage}'
                 if lease_dir is not None and cf_busy is not None:
+                    pre_seq = int(cf_busy.read_ledger_meta(lease_dir).get('lastSeq') or 0)
                     with cf_busy.acquire_lease(lease_dir, 'retest', ttl=28.0, now=now_ts):
                         begin_f = clock()
-                        result = measure(ep, size)
+                        result = measure(ep, size, generation) if measure is probe else measure(ep, size)
                         end_f = clock()
-                    if result.get('outcome') == 'preempted':
+                    post_seq = int(cf_busy.read_ledger_meta(lease_dir).get('lastSeq') or 0)
+                    outcome_raw = str(result.get('outcome') or 'unavailable')
+                    if post_seq == pre_seq:
+                        # Subprocess did not write ledger directly (e.g. mock or container restart before binary exec)
+                        sec_val = float(result.get('seconds') or 0.0)
+                        dl_s = result.get('dlStartTs')
+                        dl_e = result.get('dlEndTs')
+                        if dl_s is None and outcome_raw in ('ok', 'preempted', 'failed'):
+                            dl_e = end_f
+                            dl_s = max(begin_f, end_f - sec_val) if sec_val > 0 else begin_f
+                        ttfb_v = result.get('ttfb')
+                        fb_ts = (float(dl_s) + float(ttfb_v)) if (dl_s is not None and ttfb_v) else None
+                        rx_b = int(result.get('bytes') or result.get('receivedBytes') or 0)
+                        http_st = int(result.get('status') or result.get('httpStatus') or 0)
+                        cf_busy.append_download_record(
+                            lease_dir,
+                            category='retest',
+                            task_start_ts=begin_f,
+                            task_end_ts=end_f,
+                            download_start_ts=dl_s,
+                            first_byte_ts=fb_ts,
+                            download_end_ts=dl_e,
+                            requested_bytes=size,
+                            received_bytes=rx_b,
+                            http_status=http_st,
+                            exit_code=int(result.get('rc') or 0),
+                            status=outcome_raw,
+                            failure_reason='' if outcome_raw == 'ok' else f'retest_{outcome_raw}',
+                            preempted=(outcome_raw == 'preempted'),
+                            endpoint=ep,
+                            generation=generation,
+                            schedule_slot=str(frozen.get('scheduleSlot') or ''),
+                            round_index=stage + 1,
+                            host_scope='measurement',
+                            also_record_window=(outcome_raw not in ('preempted', 'transient_restart')),
+                        )
+                    if outcome_raw == 'preempted':
                         if end_f - start < MAX_DEFER_AGE_SEC:
                             work['lastInterrupt'] = {'ep': ep, 'stage': stage, 'reason': 'preempted_by_fault_check', 'at': int(end_f)}
                             save(pending, work)
                             return False
                         result = {'outcome': 'unavailable'}
-                    elif result.get('outcome') == 'transient_restart':
+                    elif outcome_raw == 'transient_restart':
                         tries = int(transient_retries.get(retry_key, 0))
                         if tries < MAX_TRANSIENT_RETRIES and end_f - start < MAX_DEFER_AGE_SEC:
                             transient_retries[retry_key] = tries + 1
@@ -224,7 +290,8 @@ def advance(state, manifest, measure=probe, clock=time.time, lease_dir=None):
                             return False
                         result = {'outcome': 'unavailable'}
                     else:
-                        cf_busy.record_transfer_window(lease_dir, 'retest', begin_f, end_f)
+                        if post_seq > pre_seq:
+                            cf_busy.record_transfer_window(lease_dir, 'retest', begin_f, end_f)
                         if cf_busy.window_overlapped(lease_dir, 'retest', begin_f, end_f):
                             if overlap_retries.get(retry_key, 0) < 1 and end_f - start < MAX_DEFER_AGE_SEC:
                                 overlap_retries[retry_key] = overlap_retries.get(retry_key, 0) + 1
@@ -303,7 +370,7 @@ def main():
         export = runpy.run_path('/usr/local/libexec/cfdata-export-haproxy')['export']
         manifest = json.loads(export(RUNTIME))
         lease_dir = RUNTIME / '.cfdata-leases'
-        if advance(STATE, manifest, lease_dir=lease_dir):
+        if advance(STATE, manifest, lease_dir=lease_dir, runtime_dir=RUNTIME):
             subprocess.run(['systemctl', 'start', '--no-block', 'cfdata-push.service'], check=True)
 
 

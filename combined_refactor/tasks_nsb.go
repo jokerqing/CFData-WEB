@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 )
 
@@ -527,6 +528,57 @@ func runNSBDownloadSpeed(ctx context.Context, ip string, port int, enableTLS boo
 	if speed, err, enabled := runProxySpeedTestWithMinimum(ctx, ip, port, testURL, minimumMbps); enabled {
 		return speed * 1024, err
 	}
+	directTaskStart := float64(time.Now().UnixMilli()) / 1000.0
+	var directDLStart, directFirstByte float64
+	var directStatus int
+	var directBytes int64
+	var directReason string
+	defer func() {
+		lctx := getProxyLedgerContext(ctx)
+		if lctx == nil {
+			return
+		}
+		nowS := max(directTaskStart, float64(time.Now().UnixMilli())/1000.0)
+		isPre := lctx.Preempted != nil && lctx.Preempted.Load()
+		st := "ok"
+		rsn := directReason
+		if isPre {
+			st = "preempted"
+			rsn = "preempted_by_fault_priority"
+		} else if rsn != "" {
+			st = "failed"
+		}
+		var dS, dE, fb *float64
+		if directDLStart > 0 {
+			dsVal := directDLStart
+			deVal := max(dsVal, nowS)
+			dS = &dsVal
+			dE = &deVal
+		}
+		if directFirstByte > 0 {
+			fbVal := directFirstByte
+			fb = &fbVal
+		}
+		appendProxyDownloadLedger(proxyLedgerWriteArgs{
+			Category:        lctx.Category,
+			RoundIndex:      1,
+			TaskStartTs:     directTaskStart,
+			TaskEndTs:       nowS,
+			DownloadStartTs: dS,
+			FirstByteTs:     fb,
+			DownloadEndTs:   dE,
+			RequestedBytes:  200 * 1024 * 1024,
+			ReceivedBytes:   directBytes,
+			HTTPStatus:      directStatus,
+			ExitCode:        boolToExitCode(st != "ok"),
+			Status:          st,
+			FailureReason:   rsn,
+			Preempted:       isPre,
+			Endpoint:        net.JoinHostPort(ip, strconv.Itoa(port)),
+			Generation:      lctx.Generation,
+			ScheduleSlot:    lctx.ScheduleSlot,
+		})
+	}()
 	const speedWindow = 10 * time.Second
 	const speedMaxBytes = 200 * 1024 * 1024
 
@@ -565,12 +617,16 @@ func runNSBDownloadSpeed(ctx context.Context, ip string, port int, enableTLS boo
 	req.Header.Set("Accept-Encoding", "identity")
 
 	start := time.Now()
+	directDLStart = float64(start.UnixMilli()) / 1000.0
 	resp, err := client.Do(req)
 	if err != nil {
+		directReason = "connect_or_tls_failed"
 		return 0, "测速请求失败: " + err.Error()
 	}
 	defer resp.Body.Close()
+	directStatus = resp.StatusCode
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		directReason = fmt.Sprintf("http_%d", resp.StatusCode)
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return 0, formatSpeedHTTPFailure(resp.StatusCode)
 	}
@@ -604,6 +660,8 @@ func runNSBDownloadSpeed(ctx context.Context, ip string, port int, enableTLS boo
 	for {
 		select {
 		case <-ctx.Done():
+			directBytes = written
+			directReason = "context_canceled"
 			cancel()
 			resp.Body.Close()
 			<-readerDone
@@ -615,7 +673,11 @@ func runNSBDownloadSpeed(ctx context.Context, ip string, port int, enableTLS boo
 			goto done
 		case chunk := <-chunks:
 			if chunk.n > 0 {
+				if written == 0 {
+					directFirstByte = float64(time.Now().UnixMilli()) / 1000.0
+				}
 				written += int64(chunk.n)
+				directBytes = written
 				if written >= speedMaxBytes {
 					cancel()
 					resp.Body.Close()
@@ -625,6 +687,8 @@ func runNSBDownloadSpeed(ctx context.Context, ip string, port int, enableTLS boo
 			}
 			if chunk.err != nil {
 				if chunk.err != io.EOF {
+					directBytes = written
+					directReason = "body_read_error"
 					cancel()
 					resp.Body.Close()
 					<-readerDone
@@ -874,6 +938,12 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 	var proxyAlternatives map[string][]iptestResult
 	_, proxyEnabled, _ := loadProxySpeedConfig()
 	if proxyEnabled {
+		if !testing.Testing() || strings.TrimSpace(os.Getenv("CFDATA_LEASE_DIR")) != "" {
+			_ = touchProxyLedgerWatermark([]string{"nsb-scan"}, float64(time.Now().UnixMilli())/1000.0, 500*time.Millisecond)
+			defer func() {
+				_ = touchProxyLedgerWatermark([]string{"nsb-scan"}, float64(time.Now().UnixMilli())/1000.0, 500*time.Millisecond)
+			}()
+		}
 		preMergeCount := len(nsbResults)
 		nsbResults, proxyAlternatives = groupProxySpeedCandidates(nsbResults)
 		funnel.DistinctIPs = len(nsbResults)
@@ -954,7 +1024,11 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 					continue
 				}
 				release := acquireProxyLease("nsb-scan", 70*time.Second)
-				dlStart := time.Now()
+				candCtx = withProxyLedgerContext(candCtx, proxyLedgerContext{
+					Category:     "nsb-scan",
+					ScheduleSlot: activeSchedulerSlotKey(),
+					Preempted:    &preempted,
+				})
 				var speed float64
 				var speedErr string
 				if candidates := proxyAlternatives[nsbResults[idx].ipAddr]; len(candidates) > 0 {
@@ -969,14 +1043,12 @@ func runNSBTask(ctx context.Context, session *appSession, fileName, fileContent,
 					res := &nsbResults[idx]
 					speed, speedErr = runNSBDownloadSpeed(candCtx, res.ipAddr, res.port, enableTLS, speedURL, speedMin)
 				}
-				dlEnd := time.Now()
 				stopPreempt()
 				release()
 				if preempted.Load() {
 					proxySpeedProofs.Delete(net.JoinHostPort(nsbResults[idx].ipAddr, strconv.Itoa(nsbResults[idx].port)))
 					continue
 				}
-				recordProxyTransferWindow("nsb-scan", dlStart, dlEnd)
 				return speed, speedErr
 			}
 			return 0, "故障复核优先让行超时"

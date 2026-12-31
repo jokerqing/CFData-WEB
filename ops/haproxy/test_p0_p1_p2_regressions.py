@@ -292,7 +292,7 @@ class P0WatchdogAndUpdaterSafetyTests(unittest.TestCase):
         status_path.write_text(json.dumps(prior_status))
 
         # 1) Pull failure preserves active status.json binding for Challenge checks
-        with patch.multiple(update, DIR=self.root), \
+        with patch.multiple(update, DIR=self.root, LOCK_FILE=self.root / "update.lock", CONFIG=self.root / "haproxy.cfg"), \
                 patch.object(update, "fetch_source", side_effect=RuntimeError("SSH timeout")), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc = update.main()
@@ -307,7 +307,7 @@ class P0WatchdogAndUpdaterSafetyTests(unittest.TestCase):
         older = dict(good, generatedAt=good["generatedAt"] - 60)
         for n in older["nodes"]:
             n["checkedAt"] = older["generatedAt"]
-        with allow_fixtures(), patch.multiple(update, DIR=self.root), \
+        with allow_fixtures(), patch.multiple(update, DIR=self.root, LOCK_FILE=self.root / "update.lock", CONFIG=self.root / "haproxy.cfg"), \
                 patch.object(update, "fetch_source", return_value=older), \
                 contextlib.redirect_stdout(io.StringIO()):
             rc2 = update.main()

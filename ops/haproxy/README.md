@@ -59,7 +59,8 @@ systemctl list-timers cfdata-hk-watch.timer
 
 ```sh
 install -d -m 700 /var/lib/cfdata-retest
-install -m 644 cf_retest.py /usr/local/libexec/
+install -m 644 cf_busy.py cf_retest.py /usr/local/libexec/
+install -m 755 cf_controlled_probe.py /usr/local/libexec/cf_controlled_probe.py
 install -m 644 systemd/cfdata-retest.service systemd/cfdata-retest.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now cfdata-retest.timer
@@ -74,8 +75,10 @@ systemctl enable --now cfdata-retest.timer
 
 ```sh
 install -d -m 700 /etc/cf-haproxy /var/lib/cf-haproxy
-install -m 644 cf_challenge.py cf_stability.py cf_candidates.py /usr/local/sbin/
-install -m 755 cf-haproxy-update cf-haproxy-watchdog /usr/local/sbin/
+install -m 644 cf_busy.py cf_challenge.py cf_stability.py cf_candidates.py /usr/local/sbin/
+install -m 755 cf-haproxy-update cf-haproxy-watchdog cf-haproxy-telemetry cf_controlled_probe.py /usr/local/sbin/
+/usr/local/sbin/cf-haproxy-watchdog --check-deps
+/usr/local/sbin/cf_controlled_probe.py --check-deps
 install -m 644 systemd/cf-haproxy-*.service systemd/cf-haproxy-*.timer /etc/systemd/system/
 install -Dm644 systemd/cf-haproxy-update.service.d/override.conf /etc/systemd/system/cf-haproxy-update.service.d/override.conf
 install -Dm644 systemd/cf-haproxy-watchdog.service.d/override.conf /etc/systemd/system/cf-haproxy-watchdog.service.d/override.conf
@@ -197,11 +200,11 @@ systemctl enable --now cfdata-push.path
 
 19:00–23:00 每两分钟探测一次，每次请求 4 MB。其他时间每五分钟一次，每次请求 6 MB。两种模式共用 3 MB 的正常判定下限。定时器有最多五秒随机延迟，同一服务运行中不会并发启动另一轮。按四个主节点且不发生复测估算，高峰四小时共请求约 1.92 GB，比原五分钟一次、每次 6 MB 多约 768 MB，实际流量还取决于复测及备机探测。
 
-升级时先将 `cf_challenge.py`、`cf_stability.py` 与两个脚本一起安装，确认 `update.env` 与覆盖文件存在。重新加载 systemd 后执行 `systemctl restart cf-haproxy-watchdog.timer`，再用 `systemctl list-timers 'cf-haproxy-*'` 和 `systemctl show cf-haproxy-watchdog.timer -p TimersCalendar` 核对。回滚时同时恢复原时间列表、定时器和脚本，保留历史库备查。
+升级时先将 `cf_busy.py`、`cf_challenge.py`、`cf_stability.py` 与各主脚本一起安装到 `/usr/local/sbin/`（测速端同步安装 `cf_busy.py`、`cf_retest.py` 与 `cf_controlled_probe.py` 到 `/usr/local/libexec/`），执行 `/usr/local/sbin/cf-haproxy-watchdog --check-deps` 与 `/usr/local/sbin/cf_controlled_probe.py --check-deps` 确认依赖与记账模块完整，确认 `update.env` 与覆盖文件存在。首次启用统一下载账本前，若状态目录存在历史测试残留，先在维护窗口执行 `python3 /usr/local/sbin/cf_busy.py --quarantine-and-init --state-dir /var/lib/cf-haproxy --quarantine-dir /root/cf-haproxy-test-ledger-quarantine-<timestamp> --host-scope proxy --source watchdog --entrypoint-path /usr/local/sbin/cf-haproxy-watchdog --dry-run > /tmp/quarantine-dry-run.json` 核对校验和，再以 `--expected-dry-run-json /tmp/quarantine-dry-run.json`（代理端默认同时持锁复核已审计的 `21` 条记录、`18` 个窗口及三项原始 `SHA-256`）在单一互斥锁下完成 `0700` 隔离备份、`QUARANTINE_MANIFEST.json` 落盘与全新 Genesis 账本原子切换（schema 3，代理端心跳与活动信标新鲜度阈值 `330s`，测速端独立阈值 `300s`；严禁覆盖已有隔离目录）。跨机受控补测通过 `--proxy-observer-cmd` 与 `--meas-observer-cmd` 分别调用代理端 `/usr/local/sbin/cf_controlled_probe.py --dump-host-state --host-role proxy --state-dir /var/lib/cf-haproxy` 和测速端 `/usr/local/libexec/cf_controlled_probe.py --dump-host-state --host-role measurement --state-dir /opt/cfdata/runtime/.cfdata-leases`，任一端状态失联、超时或账本新增序号不连续即自动闭锁拒跑或作废样本。离线或现网只读事件时间切片使用 `/usr/local/sbin/cf-haproxy-telemetry --freeze-slice --journal-json <path> [--events-jsonl /var/lib/cf-haproxy/telemetry-events.jsonl] --start <start_epoch> --end <end_epoch>`（或 `--journal-live`）。重新加载 systemd 后执行 `systemctl restart cf-haproxy-watchdog.timer`，再用 `systemctl list-timers 'cf-haproxy-*'` 和 `systemctl show cf-haproxy-watchdog.timer -p TimersCalendar` 核对。回滚时同时恢复原时间列表、定时器和脚本，保留历史库备查。
 
 ## 离线验证与回滚
 
-在本目录运行 `python3 -B -m unittest discover -v`。测试直接加载三个程序，网络、管理套接字及重载使用模拟对象。安装脚本后可运行 `systemd-analyze verify systemd/*.service systemd/*.timer systemd/*.path`。Go 部分在 `combined_refactor/` 运行 `go test ./...`。
+在本目录运行 `python3 -B -m unittest discover -v`。所有单元测试默认启用生产路径写入禁止断言（`ProductionPathWriteError` / Go `assertNotProductionPathInTests`），即使未使用 `unshare` 也会拦截对 `/var/lib/cf-haproxy`、`/opt/cfdata`、`/var/lib/cfdata-retest`、`/etc/haproxy`、`/etc/cf-haproxy` 及 `/run/lock/cf-haproxy*` 的任何写入或加锁。测试直接加载三个程序，网络、管理套接字及重载使用模拟对象。安装脚本后可运行 `systemd-analyze verify systemd/*.service systemd/*.timer systemd/*.path`。Go 部分在 `combined_refactor/` 运行 `go test ./...`。
 
 更新器在配置变更前执行语法校验，重载失败时尝试恢复 `/etc/haproxy/haproxy.cfg.quality-rollback` 并再次重载。该文件只保存上次替换前的版本。手工回滚时先在测速端停用可选的 `cfdata-push.path`，再在代理端停用两个 timer，确认一次性服务已结束。恢复备份的模板、环境、程序、单元和已知可用配置，执行 `systemctl daemon-reload` 和 `haproxy -c -f /etc/haproxy/haproxy.cfg`。验证成功后执行 `systemctl reload haproxy`，核对节点运行状态与连接，再恢复原触发器。已中断的连接需要客户端重连。
 
