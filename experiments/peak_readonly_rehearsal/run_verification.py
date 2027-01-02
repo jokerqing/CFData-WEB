@@ -1538,6 +1538,39 @@ def check_real_openssh_loopback_and_cleanup() -> tuple[dict[str, Any], dict[str,
             assert not c_sock.exists() and not c_shm.exists()
             assert not live.ManagedReadOnlyHybridChannel._is_pid_alive(c_mux_pid), 'Live ControlMaster PID must terminate on SIGTERM!'
 
+            # ---------------- 4b) Real SIGSTOP-Hung ControlMaster -> Real `ssh -O exit` Timeout & Verified SIGKILL Recovery ----------------
+            hung_chan = live.ManagedReadOnlyHybridChannel(
+                runtime_tmpfs_parent=Path('/dev/shm'),
+                proxy_target=proxy_target,
+                proxy_port=sshd_port,
+                proxy_known_hosts_file=kh_correct,
+                proxy_key_file=dedicated_cli_key,
+                expected_proxy_host_token=expected_host_tok,
+                proxy_env=client_env,
+                use_ssh_control_master=True,
+                mux_query_timeout_sec=0.30,
+                mux_exit_timeout_sec=0.35,
+                mux_term_wait_sec=0.10,
+                mux_kill_wait_sec=0.25,
+            )
+            hung_chan.__enter__()
+            hung_shm = hung_chan.runtime_dir
+            hung_sock = hung_chan.control_sock
+            assert hung_shm is not None and hung_sock is not None
+            hung_chan.ensure_transport()
+            hung_mux_pid = hung_chan.mux_master_pid
+            assert hung_mux_pid is not None and hung_mux_pid > 0
+            assert hung_chan.mux_master_identity is not None
+            # Freeze the real OpenSSH ControlMaster daemon so `ssh -O exit` genuinely times out!
+            os.kill(hung_mux_pid, signal.SIGSTOP)
+            hung_audit = hung_chan.cleanup()
+            assert hung_audit['muxExitInvoked'] is True and hung_audit['muxExitTimedOut'] is True, hung_audit
+            assert hung_audit['muxMasterIdentityVerified'] is True and hung_audit['muxMasterPidTerminated'] is True, hung_audit
+            assert hung_audit['controlSocketRemoved'] is True and hung_audit['runtimeTmpfsDirRemoved'] is True, hung_audit
+            assert hung_audit['ok'] is True and hung_audit['cleanupState'] == 'verified_complete', hung_audit
+            assert not hung_sock.exists() and not hung_shm.exists()
+            assert not live.ManagedReadOnlyHybridChannel._is_pid_alive(hung_mux_pid)
+
             # ---------------- 5) Legacy Lightweight Unit Checks Explicitly Labeled by Actual Scope ----------------
             fake_banner_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             fake_banner_srv.bind(('127.0.0.1', 0))
@@ -1609,6 +1642,7 @@ def check_real_openssh_loopback_and_cleanup() -> tuple[dict[str, Any], dict[str,
                     'sigtermChildExitCode': sig_rc,
                     'sigtermLiveMuxMasterPidTerminated': True,
                     'sigtermTmpfsAndSocketRemoved': True,
+                    'hungControlMasterRealExitTimeoutRecovered': True,
                 },
                 'legacySyntheticUnitChecksScopeAnnotations': {
                     'bannerOnlyDisconnectUnitCheck': {
@@ -1918,6 +1952,216 @@ def run_netns_loopback_tier() -> dict[str, Any]:
     }
 
 
+def check_mux_timeout_retryable_cleanup_and_pid_identity() -> dict[str, Any]:
+    """Commit 2 regressions:
+      1. Astra's `simulatedExitTimeout` fault-injection counterexample (`_query_mux_master_pid` -> `(False, None)`
+         + `ssh -O exit` raises `TimeoutExpired`): no unhandled `TimeoutExpired`, socket & runtime dir physically
+         removed, unknown master identity marked `retryable_failure` (`ok=False`, `_cleaned_up=False`), second
+         `cleanup()` NOT skipped (`cleanupAttempts == 2`), and `__exit__` raises `ChannelCleanupError`.
+      2. Bounded `_query_mux_master_pid` timeout (`ssh -O check` hang bounded by `mux_query_timeout_sec`).
+      3. Transient `shutil.rmtree` failure leaves `cleanupState == 'retryable_failure'` on attempt 1 and transitions
+         to `'verified_complete'` on attempt 2, with attempt 3 idempotent.
+      4. Session-PID `/proc` ownership check refuses to signal a live non-session/foreign PID.
+      5. Session-owned stuck process ignoring `SIGTERM` discovered via `/proc/<pid>/cmdline` `ControlPath` token
+         when both `ssh -O check` and `ssh -O exit` time out -> escalated `SIGTERM` -> `SIGKILL` -> verified dead.
+    """
+    from unittest.mock import patch
+
+    # 1) Astra's exact `simulatedExitTimeout` fault-injection counterexample
+    with tempfile.TemporaryDirectory(prefix='.rev-exit-to-') as tmp:
+        d = Path(tmp)
+        chan = live.ManagedReadOnlyHybridChannel(
+            runtime_tmpfs_parent=d,
+            proxy_target='test.invalid',
+            proxy_known_hosts_file=d / 'hosts',
+            proxy_key_file=d / 'key',
+            mux_query_timeout_sec=0.15,
+            mux_exit_timeout_sec=0.15,
+        )
+        chan.runtime_dir = d / 'test-only'
+        chan.runtime_dir.mkdir(mode=0o700)
+        chan.control_sock = chan.runtime_dir / 'cm_p.sock'
+        chan.control_sock.touch()
+        chan.mux_master_pid = None
+
+        raised_timeout = False
+        with patch.object(chan, '_query_mux_master_pid', return_value=(False, None)), patch.object(
+            live.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 3)
+        ):
+            try:
+                aud1 = chan.cleanup()
+            except subprocess.TimeoutExpired:
+                raised_timeout = True
+                aud1 = {}
+            second_skipped_before_call2 = chan._cleaned_up
+            aud2 = chan.cleanup()
+
+        assert raised_timeout is False, 'cleanup() must catch TimeoutExpired and enter teardown'
+        assert not chan.control_sock.exists(), 'control_sock must be physically removed during teardown'
+        assert not chan.runtime_dir.exists(), 'runtime_dir must be physically removed during teardown'
+        assert second_skipped_before_call2 is False, 'unknown master identity must NOT prematurely mark _cleaned_up=True'
+        assert aud1['ok'] is False and aud1['cleanupState'] == 'retryable_failure', aud1
+        assert aud2['cleanupAttempts'] == 2 and aud2['cleanupState'] == 'retryable_failure', aud2
+        assert 'mux_master_identity_unknown_after_exit_failure' in aud2['failureReasons'], aud2
+
+        exit_raised_cleanup_err = False
+        try:
+            chan.__exit__(None, None, None)
+        except live.ChannelCleanupError:
+            exit_raised_cleanup_err = True
+        assert exit_raised_cleanup_err is True
+
+    # 2) Hung `_query_mux_master_pid` bounded timeout
+    with tempfile.TemporaryDirectory(prefix='.rev-query-to-') as tmp2:
+        d2 = Path(tmp2)
+        chan_q = live.ManagedReadOnlyHybridChannel(
+            runtime_tmpfs_parent=d2,
+            proxy_target='test.invalid',
+            proxy_known_hosts_file=d2 / 'hosts',
+            proxy_key_file=d2 / 'key',
+            mux_query_timeout_sec=0.12,
+        )
+        chan_q.runtime_dir = d2 / 'rt'
+        chan_q.runtime_dir.mkdir(mode=0o700)
+        chan_q.control_sock = chan_q.runtime_dir / 'cm_p.sock'
+        chan_q.control_sock.touch()
+
+        with patch.object(live.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 0.12)):
+            q_ok, q_pid = chan_q._query_mux_master_pid()
+        assert q_ok is False and q_pid is None
+        assert any('mux_pid_query_timeout' in x for x in chan_q._diagnostics_log)
+
+    # 3) Transient `rmtree` error -> `retryable_failure` on attempt 1 -> `verified_complete` on attempt 2
+    with tempfile.TemporaryDirectory(prefix='.rev-retry-rm-') as tmp3:
+        d3 = Path(tmp3)
+        chan_r = live.ManagedReadOnlyHybridChannel(
+            runtime_tmpfs_parent=d3,
+            proxy_target='test.invalid',
+            proxy_known_hosts_file=None,
+            proxy_key_file=None,
+            use_ssh_control_master=False,
+        )
+        chan_r.runtime_dir = d3 / 'rt_retry'
+        chan_r.runtime_dir.mkdir(mode=0o700)
+
+        def _fail_rmtree_once(_path: Any, ignore_errors: bool = False, onerror: Any = None) -> None:
+            if onerror is not None:
+                try:
+                    raise PermissionError('simulated_busy_mount')
+                except PermissionError:
+                    onerror(os.rmdir, str(_path), sys.exc_info())
+
+        with patch.object(live.shutil, 'rmtree', side_effect=_fail_rmtree_once):
+            r_aud1 = chan_r.cleanup()
+        assert r_aud1['ok'] is False and r_aud1['cleanupState'] == 'retryable_failure'
+        assert chan_r.runtime_dir.exists() and chan_r._cleaned_up is False
+
+        r_aud2 = chan_r.cleanup()
+        assert r_aud2['ok'] is True and r_aud2['cleanupState'] == 'verified_complete'
+        assert r_aud2['cleanupAttempts'] == 2 and not chan_r.runtime_dir.exists()
+        r_aud3 = chan_r.cleanup()
+        assert r_aud3['cleanupAttempts'] == 2  # Idempotent once verified_complete!
+
+    # 4) Refuse to signal a live foreign/non-session PID
+    with tempfile.TemporaryDirectory(prefix='.rev-foreign-pid-') as tmp4:
+        d4 = Path(tmp4)
+        foreign_p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'])
+        try:
+            chan_f = live.ManagedReadOnlyHybridChannel(
+                runtime_tmpfs_parent=d4,
+                proxy_target='test.invalid',
+                proxy_known_hosts_file=d4 / 'hosts',
+                proxy_key_file=d4 / 'key',
+            )
+            chan_f.runtime_dir = d4 / 'rt_f'
+            chan_f.runtime_dir.mkdir(mode=0o700)
+            chan_f.control_sock = chan_f.runtime_dir / 'cm_p.sock'
+            chan_f.mux_master_pid = foreign_p.pid  # Unverified foreign PID!
+            f_aud = chan_f.cleanup()
+            assert foreign_p.poll() is None, 'Foreign non-session PID must NEVER be killed!'
+            assert f_aud['ok'] is False and f_aud['cleanupState'] == 'retryable_failure', f_aud
+            assert any(r.startswith('unverified_pid_refused_signal:') for r in f_aud['failureReasons']), f_aud
+        finally:
+            foreign_p.kill()
+            foreign_p.wait(timeout=2.0)
+
+    # 5) Real OS process with argv0 `ssh` + session `ControlPath` ignoring SIGTERM -> discovered via `/proc` & SIGKILLed
+    with tempfile.TemporaryDirectory(prefix='.rev-real-stuck-proc-') as tmp5:
+        d5 = Path(tmp5)
+        rt5 = d5 / 'rt5'
+        rt5.mkdir(mode=0o700)
+        sock5 = rt5 / 'cm_p.sock'
+        sock5.touch()
+        ready5 = d5 / 'ready.flag'
+        stuck_code = (
+            "import pathlib, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"pathlib.Path({str(ready5)!r}).write_text('1'); "
+            "time.sleep(30)"
+        )
+        # Spawn with `/ssh ` in cmdline + exact `ControlPath=<sock5>` token so `/proc/<pid>/cmdline` matches this session
+        fake_ssh_link = d5 / 'ssh'
+        os.symlink(sys.executable, fake_ssh_link)
+        stuck_p = subprocess.Popen(
+            [str(fake_ssh_link), '-B', '-c', stuck_code, f'ControlPath={sock5}'],
+        )
+        try:
+            dl5 = time.monotonic() + 3.0
+            while time.monotonic() < dl5 and not ready5.is_file():
+                time.sleep(0.02)
+            assert ready5.is_file()
+
+            chan_s = live.ManagedReadOnlyHybridChannel(
+                runtime_tmpfs_parent=d5,
+                proxy_target='test.invalid',
+                proxy_known_hosts_file=d5 / 'hosts',
+                proxy_key_file=d5 / 'key',
+                mux_query_timeout_sec=0.10,
+                mux_exit_timeout_sec=0.10,
+                mux_term_wait_sec=0.06,
+                mux_kill_wait_sec=0.15,
+            )
+            chan_s.runtime_dir = rt5
+            chan_s.control_sock = sock5
+            chan_s.mux_master_pid = None
+
+            with patch.object(live.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ssh', 0.10)):
+                # Background thread reaps child once SIGKILL lands so `/proc/<pid>` transitions to dead
+                def _reaper() -> None:
+                    stuck_p.wait(timeout=3.0)
+
+                t_rp = threading.Thread(target=_reaper, daemon=True)
+                t_rp.start()
+                s_aud = chan_s.cleanup()
+                t_rp.join(timeout=2.0)
+
+            assert stuck_p.poll() is not None, 'Session-verified stuck mux process must be terminated via SIGKILL'
+            assert s_aud['ok'] is True and s_aud['cleanupState'] == 'verified_complete', s_aud
+            assert s_aud['muxMasterPidRecorded'] == stuck_p.pid and s_aud['muxMasterIdentityVerified'] is True
+            assert s_aud['muxMasterPidTerminated'] is True
+            assert not sock5.exists() and not rt5.exists()
+        finally:
+            if stuck_p.poll() is None:
+                stuck_p.kill()
+                stuck_p.wait(timeout=2.0)
+
+    return {
+        'allPassed': True,
+        'astraSimulatedExitTimeoutCounterexample': {
+            'exception': False,
+            'socketRemains': False,
+            'directoryRemains': False,
+            'secondCleanupSkipped': False,
+            'cleanupState': 'retryable_failure',
+            'exitContextRaisesChannelCleanupError': True,
+        },
+        'queryTimeoutBounded': True,
+        'transientRmtreeRetryVerifiedComplete': True,
+        'foreignNonSessionPidProtected': True,
+        'stuckSessionMuxEscalatedSigkillVerified': True,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='Unified clean-checkout offline verification runner')
     ap.add_argument('--suite', choices=('all', 'regular', 'netns-loopback'), default='all')
@@ -1945,6 +2189,7 @@ def main() -> int:
         strict_bool = check_strict_boolean_snapshot_consistency_four_checkpoints()
         sim_matrix = check_simulated_collector_matrix()
         blank_bundle = check_minimal_bundle_blank_dir_rehearsal()
+        mux_cleanup = check_mux_timeout_retryable_cleanup_and_pid_identity()
         opsec_bundle = recalc.verify_directory_opsec_and_bundle(ROOT)
         assert opsec_bundle['ok'] is True, opsec_bundle
         regular_res = {
@@ -1955,6 +2200,7 @@ def main() -> int:
             'baselineMissingMarkerInReport': sim_matrix['baseline']['missingMarkerInReport'],
             'minimalBundleBlankDirPassed': blank_bundle['allPassed'],
             'zeroBytecodeFilesWritten': blank_bundle['zeroBytecodeFilesWritten'],
+            'muxTimeoutRetryableCleanupAndPidIdentity': mux_cleanup,
             'opsecAndPinnedCoordinatorAudit': opsec_bundle,
         }
 

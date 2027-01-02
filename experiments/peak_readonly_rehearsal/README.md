@@ -33,5 +33,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B experiments/peak_readonly_rehearsal/run_ver
 ## 首推基线（`rev5` 迁入）待后续小步提交依次关闭的三项工作
 
 1. **受限身份的读权限与逐字段权限矩阵**：现网代理端 `status.json`、`watchdog.json`、`refresh-status.json` 为 `root` `0600`，`haproxy.cfg` 为 `root:root` `0640`，且仅有管理级 `admin.sock`（`0660` `level admin`，无 `readonly.sock`）。需补齐逐字段来源、读取身份与权限矩阵，并实现由可信侧只输出脱敏必要状态的最小方案，严禁将专用账号加入管理组、开放管理套接字、放宽原文件权限或回退管理连接。
-2. **SSH 主进程查询与退出清理超时保护**：`ManagedReadOnlyHybridChannel` 的 `_query_mux_master_pid` 需补有界超时，`cleanup()` 需避免提前置 `_cleaned_up = True` 导致 `ssh -O exit` 超时时跳过收尾且二次清理不可重试；需区分清理中、已验证完成与可重试失败，终止进程前核实属于本次会话，核验进程、套接字与临时目录实际消失并补故障注入回归。
+2. **[已关闭] SSH 主进程查询与退出清理超时保护**：`ManagedReadOnlyHybridChannel` 已为 `_query_mux_master_pid`（默认 `2.0 s`）与 `ssh -O exit`（默认 `3.0 s`）设置有界超时，异常/超时必进入收尾；实现 `idle / cleaning / verified_complete / retryable_failure` 状态机，发信号前通过 `/proc/<pid>`（`uid`、`starttimeTicks`、`cmdline` 会话套接字路径）核实会话归属，物理核验进程、套接字与临时目录实际消失，身份不明或残留时明确失败（`ChannelCleanupError`）并支持重复调用重试清理。
 3. **采集环境变量说明与独立单文件复算验收入口**：需补齐 `CF_V4_PROXY_SSH_TARGET`、`CF_V4_PROXY_KNOWN_HOSTS_FILE`、`CF_V4_PROXY_SSH_KEY_FILE`（及可选端口）占位符说明，并补独立单文件只读复算入口（`--rehearsal-json`），要求 `reportedAcceptancePassed` 与 `independentAcceptancePassed` 均严格为布尔 `true` 且一致才返回 `0`（两者同为 `false`、短自测、缺字段、篡改及不连续输入一律非零退出，不依赖历史目录自动发现）。

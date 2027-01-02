@@ -38,6 +38,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -1844,17 +1845,27 @@ def collect_rehearsal_session(
     return out_doc
 
 
+class ChannelCleanupError(RuntimeError):
+    """Raised when ManagedReadOnlyHybridChannel teardown cannot verify process, socket, and tmpfs disappearance."""
+
+    def __init__(self, message: str, *, audit: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.audit = audit
+
+
 class ManagedReadOnlyHybridChannel:
-    """Execution-endpoint runtime & real OpenSSH ControlMaster lifecycle manager (`v4_rev5`):
+    """Execution-endpoint runtime & real OpenSSH ControlMaster lifecycle manager:
     1. Creates `0700` ephemeral runtime directory strictly on `/proc/mounts`-verified `tmpfs` (`/dev/shm`),
        rejecting `ext4` `/tmp` or non-tmpfs mounts.
     2. Requires a MANDATORY pre-approved dedicated SSH identity (`proxy_key_file`) and pinned `proxy_known_hosts_file`
        located OUTSIDE temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`, `/run`) and NOT on `tmpfs`, verifying
        owner UID, parent permissions, and `0400`/`0600` mode, with zero key copying and zero default-identity fallback.
     3. Establishes real OpenSSH `ControlMaster` (`-F /dev/null -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes`),
-       recording live mux master PID and exact client exit codes.
-    4. Guarantees deterministic `ssh -O exit` ControlMaster teardown, mux master process termination check, and
-       `tmpfs` socket/dir removal on normal exit, mid-session channel interruption, exception, or `SIGTERM`/`SIGINT`.
+       binding `(pid, uid, starttimeTicks, controlSockPath)` from `/proc/<pid>` with bounded query timeouts.
+    4. Implements an explicit retryable cleanup state machine (`idle` -> `cleaning` -> `verified_complete` |
+       `retryable_failure`): bounded `ssh -O check` and `ssh -O exit` timeouts ALWAYS proceed into teardown,
+       verifying session ownership before signaling any PID, physically verifying disappearance of process, socket,
+       and `tmpfs` directory, and failing closed with retained diagnostics on unknown identity or lingering residue.
     """
 
     def __init__(
@@ -1872,6 +1883,11 @@ class ManagedReadOnlyHybridChannel:
         proxy_env: dict[str, str] | None = None,
         custom_proxy_channel_argv: list[str] | None = None,
         use_ssh_control_master: bool = True,
+        mux_query_timeout_sec: float = 2.0,
+        mux_exit_timeout_sec: float = 3.0,
+        mux_term_wait_sec: float = 0.5,
+        mux_kill_wait_sec: float = 0.3,
+        proc_root: Path = Path('/proc'),
     ) -> None:
         self.runtime_tmpfs_parent = Path(runtime_tmpfs_parent)
         self.mounts_file = Path(mounts_file)
@@ -1885,26 +1901,49 @@ class ManagedReadOnlyHybridChannel:
         self.proxy_env = proxy_env
         self.custom_proxy_channel_argv = list(custom_proxy_channel_argv) if custom_proxy_channel_argv is not None else None
         self.use_ssh_control_master = bool(use_ssh_control_master and custom_proxy_channel_argv is None)
+        self.mux_query_timeout_sec = max(0.05, float(mux_query_timeout_sec))
+        self.mux_exit_timeout_sec = max(0.05, float(mux_exit_timeout_sec))
+        self.mux_term_wait_sec = max(0.02, float(mux_term_wait_sec))
+        self.mux_kill_wait_sec = max(0.02, float(mux_kill_wait_sec))
+        self.proc_root = Path(proc_root)
 
         self.runtime_dir: Path | None = None
         self.control_sock: Path | None = None
         self.mux_master_pid: int | None = None
+        self.mux_master_identity: dict[str, Any] | None = None
         self.last_mux_establish_rc: int | None = None
+        self._had_active_control_sock = False
+        self._unidentified_mux_exit_failure = False
         self._prev_sigterm: Any = None
         self._prev_sigint: Any = None
-        self._cleaned_up = False
+        self._signals_installed = False
+        self.cleanup_state: str = 'idle'
+        self.cleanup_attempts: int = 0
+        self._diagnostics_log: list[str] = []
         self.security_audit: dict[str, Any] = {}
         self.cleanup_audit: dict[str, Any] = {
+            'ok': False,
+            'cleanupState': 'idle',
+            'verifiedComplete': False,
+            'cleanupAttempts': 0,
             'channelMode': 'real_openssh_control_master' if self.use_ssh_control_master else 'custom_argv_non_ssh_simulation_no_control_master',
             'cleanedUp': False,
             'muxExitInvoked': False,
+            'muxExitTimedOut': False,
             'muxExitReturnCode': None,
             'muxMasterPidRecorded': None,
+            'muxMasterIdentityVerified': None,
             'muxMasterPidTerminated': None,
             'controlSocketRemoved': False,
             'runtimeTmpfsDirRemoved': False,
             'zeroKeyFilesEverCreatedInTmpfs': True,
+            'failureReasons': [],
+            'diagnostics': [],
         }
+
+    @property
+    def _cleaned_up(self) -> bool:
+        return self.cleanup_state == 'verified_complete'
 
     def __enter__(self) -> 'ManagedReadOnlyHybridChannel':
         if not self.runtime_tmpfs_parent.is_dir():
@@ -1943,14 +1982,226 @@ class ManagedReadOnlyHybridChannel:
         }
 
         def _sig_cleanup(signum: int, _frame: Any) -> None:
-            self.cleanup()
+            self.cleanup(raise_on_failure=False)
             raise SystemExit(128 + int(signum))
 
         self._prev_sigterm = signal.getsignal(signal.SIGTERM)
         self._prev_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGTERM, _sig_cleanup)
         signal.signal(signal.SIGINT, _sig_cleanup)
+        self._signals_installed = True
         return self
+
+    def _restore_signal_handlers(self) -> None:
+        if not self._signals_installed:
+            return
+        if self._prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, self._prev_sigterm)
+        if self._prev_sigint is not None:
+            signal.signal(signal.SIGINT, self._prev_sigint)
+        self._signals_installed = False
+
+    def _read_proc_mux_snapshot(self, pid: int) -> dict[str, Any] | None:
+        if pid <= 0:
+            return None
+        pdir = self.proc_root / str(int(pid))
+        try:
+            pst = os.stat(str(pdir))
+            stat_txt = (pdir / 'stat').read_text(encoding='utf-8', errors='replace')
+            rparen = stat_txt.rfind(')')
+            if rparen <= 0:
+                return None
+            comm = stat_txt[stat_txt.find('(') + 1:rparen]
+            after_fields = stat_txt[rparen + 2:].split()
+            if len(after_fields) < 20:
+                return None
+            state_ch = after_fields[0]
+            starttime_ticks = int(after_fields[19])
+            raw_cmd = (pdir / 'cmdline').read_bytes()
+            cmd_tokens = [t.decode('utf-8', errors='replace') for t in raw_cmd.split(b'\x00') if t]
+            cmd_joined = ' '.join(cmd_tokens)
+            return {
+                'pid': int(pid),
+                'uid': int(pst.st_uid),
+                'comm': comm,
+                'state': state_ch,
+                'starttimeTicks': starttime_ticks,
+                'cmdlineJoined': cmd_joined,
+            }
+        except (OSError, ValueError):
+            return None
+
+    def _probe_control_sock_kernel_owner_pid(self) -> int | None:
+        """Identify the exact local process bound to `self.control_sock` via Linux kernel `SO_PEERCRED`
+        or `/proc/net/unix` + `/proc/<pid>/fd` socket inode matching (succeeds even if master is SIGSTOPped)."""
+        if self.control_sock is None or not os.path.lexists(str(self.control_sock)):
+            return None
+        sock_path_str = str(self.control_sock)
+        # Method 1: Kernel SO_PEERCRED on AF_UNIX stream socket
+        if hasattr(socket, 'SO_PEERCRED'):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(0.15)
+                s.connect(sock_path_str)
+                import struct as _struct
+                creds = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _struct.calcsize('3i'))
+                peer_pid, peer_uid, _ = _struct.unpack('3i', creds)
+                if peer_pid > 0 and peer_uid == os.geteuid():
+                    return int(peer_pid)
+            except OSError:
+                pass
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        # Method 2: Match socket inode in `/proc/net/unix` against `/proc/<pid>/fd/*`
+        net_unix = self.proc_root / 'net' / 'unix'
+        target_inodes: set[str] = set()
+        if net_unix.is_file():
+            try:
+                for ln in net_unix.read_text(encoding='utf-8', errors='replace').splitlines()[1:]:
+                    parts = ln.split()
+                    if len(parts) >= 8 and parts[7] == sock_path_str and parts[6].isdigit() and int(parts[6]) > 0:
+                        target_inodes.add(f'socket:[{parts[6]}]')
+            except OSError:
+                pass
+        if target_inodes and self.proc_root.is_dir():
+            try:
+                for ent in self.proc_root.iterdir():
+                    if not ent.name.isdigit():
+                        continue
+                    cpid = int(ent.name)
+                    if cpid == os.getpid():
+                        continue
+                    fd_dir = ent / 'fd'
+                    try:
+                        if os.stat(str(ent)).st_uid != os.geteuid():
+                            continue
+                        for fd_ent in fd_dir.iterdir():
+                            try:
+                                if os.readlink(str(fd_ent)) in target_inodes:
+                                    return cpid
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+        return None
+
+    def _pid_holds_session_control_sock(self, pid: int) -> bool:
+        if self.control_sock is None:
+            return False
+        k_pid = self._probe_control_sock_kernel_owner_pid()
+        if k_pid is not None and k_pid == int(pid):
+            return True
+        sock_path_str = str(self.control_sock)
+        net_unix = self.proc_root / 'net' / 'unix'
+        inodes: set[str] = set()
+        if net_unix.is_file():
+            try:
+                for ln in net_unix.read_text(encoding='utf-8', errors='replace').splitlines()[1:]:
+                    parts = ln.split()
+                    if len(parts) >= 8 and parts[7] == sock_path_str and parts[6].isdigit() and int(parts[6]) > 0:
+                        inodes.add(f'socket:[{parts[6]}]')
+            except OSError:
+                pass
+        if inodes:
+            fd_dir = self.proc_root / str(int(pid)) / 'fd'
+            try:
+                for fd_ent in fd_dir.iterdir():
+                    try:
+                        if os.readlink(str(fd_ent)) in inodes:
+                            return True
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+        return False
+
+    def _matches_this_session_mux(self, snap: dict[str, Any] | None, *, trusted_from_control_sock: bool = False) -> tuple[bool, str]:
+        if snap is None:
+            return False, 'proc_entry_missing_or_unreadable'
+        if self.control_sock is None:
+            return False, 'control_sock_unset'
+        if snap['uid'] != os.geteuid():
+            return False, f"uid_mismatch:proc={snap['uid']}_want={os.geteuid()}"
+        sock_str = str(self.control_sock)
+        comm_l = snap['comm'].lower()
+        cmd_j = snap['cmdlineJoined']
+        is_ssh_proc = (
+            comm_l == 'ssh'
+            or cmd_j.startswith('ssh ')
+            or cmd_j.startswith('ssh:')
+            or '/ssh ' in cmd_j
+        )
+        if not is_ssh_proc:
+            return False, f"not_ssh_process:comm={snap['comm']}"
+
+        if self.mux_master_identity is not None:
+            exp_pid = self.mux_master_identity.get('pid')
+            exp_ticks = self.mux_master_identity.get('starttimeTicks')
+            if exp_pid == snap['pid'] and exp_ticks is not None:
+                if snap['starttimeTicks'] != exp_ticks:
+                    return False, f"pid_reused_starttime_mismatch:got={snap['starttimeTicks']}_want={exp_ticks}"
+                return True, 'verified_by_bound_pid_and_starttime_ticks'
+
+        if sock_str in cmd_j:
+            return True, 'verified_by_control_sock_in_cmdline'
+        if trusted_from_control_sock or self._pid_holds_session_control_sock(int(snap['pid'])):
+            return True, 'verified_by_kernel_control_socket_ownership'
+        return False, 'control_sock_not_matched_in_cmdline_or_kernel_socket'
+
+    def _bind_verified_mux_pid(self, pid: int, *, trusted_from_control_sock: bool = False) -> bool:
+        snap = self._read_proc_mux_snapshot(pid)
+        ok_m, rsn_m = self._matches_this_session_mux(snap, trusted_from_control_sock=trusted_from_control_sock)
+        if ok_m and snap is not None:
+            self.mux_master_pid = int(pid)
+            self.mux_master_identity = {
+                'pid': int(pid),
+                'uid': snap['uid'],
+                'starttimeTicks': snap['starttimeTicks'],
+                'controlSock': str(self.control_sock),
+                'verificationBasis': rsn_m,
+            }
+            return True
+        self._diagnostics_log.append(f'bind_mux_pid_unverified:pid={pid}:{rsn_m}')
+        return False
+
+    def _discover_session_mux_pid_from_proc(self) -> int | None:
+        if self.control_sock is None or not self.proc_root.is_dir():
+            return None
+        k_pid = self._probe_control_sock_kernel_owner_pid()
+        if k_pid is not None and self._bind_verified_mux_pid(k_pid, trusted_from_control_sock=True):
+            self._diagnostics_log.append(f'discovered_session_mux_pid_from_kernel_sock:{k_pid}')
+            return k_pid
+        try:
+            entries = list(self.proc_root.iterdir())
+        except OSError:
+            return None
+        for ent in entries:
+            nm = ent.name
+            if not nm.isdigit():
+                continue
+            cand_pid = int(nm)
+            if cand_pid == os.getpid():
+                continue
+            snap = self._read_proc_mux_snapshot(cand_pid)
+            ok_m, rsn_m = self._matches_this_session_mux(snap)
+            if ok_m and snap is not None:
+                self.mux_master_pid = cand_pid
+                self.mux_master_identity = {
+                    'pid': cand_pid,
+                    'uid': snap['uid'],
+                    'starttimeTicks': snap['starttimeTicks'],
+                    'controlSock': str(self.control_sock),
+                    'verificationBasis': rsn_m,
+                }
+                self._diagnostics_log.append(f'discovered_session_mux_pid_from_proc:{cand_pid}')
+                return cand_pid
+        return None
 
     def _query_mux_master_pid(self) -> tuple[bool, int | None]:
         if not self.use_ssh_control_master or self.control_sock is None or not self.control_sock.exists():
@@ -1960,14 +2211,30 @@ class ManagedReadOnlyHybridChannel:
             '-o', f'ControlPath={self.control_sock}',
             self.proxy_target,
         ]
-        chk = subprocess.run(chk_argv, capture_output=True, text=True, check=False)
+        try:
+            chk = subprocess.run(
+                chk_argv,
+                env=self.proxy_env,
+                capture_output=True,
+                text=True,
+                timeout=self.mux_query_timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._diagnostics_log.append(f'mux_pid_query_timeout:{self.mux_query_timeout_sec}s')
+            return False, None
+        except OSError as exc:
+            self._diagnostics_log.append(f'mux_pid_query_oserror:{type(exc).__name__}')
+            return False, None
+
         if chk.returncode != 0:
             return False, None
         combined = f'{chk.stdout}\n{chk.stderr}'
         m = re.search(r'pid=(\d+)', combined)
         pid_val = int(m.group(1)) if m else None
         if pid_val is not None:
-            self.mux_master_pid = pid_val
+            if not self._bind_verified_mux_pid(pid_val, trusted_from_control_sock=True):
+                self.mux_master_pid = pid_val
         return True, pid_val
 
     def ensure_transport(self) -> None:
@@ -1975,6 +2242,7 @@ class ManagedReadOnlyHybridChannel:
             return
         alive, _ = self._query_mux_master_pid()
         if alive:
+            self._had_active_control_sock = True
             return
         assert self.proxy_known_hosts_file is not None and self.proxy_key_file is not None
         mux_argv = rev5.build_verified_proxy_ssh_mux_argv(
@@ -1988,7 +2256,10 @@ class ManagedReadOnlyHybridChannel:
         self.last_mux_establish_rc = p_mux.returncode
         if p_mux.returncode != 0:
             raise RuntimeError(f'ssh_control_master_establish_failed:rc={p_mux.returncode}')
-        self._query_mux_master_pid()
+        self._had_active_control_sock = True
+        _, q_pid = self._query_mux_master_pid()
+        if q_pid is None and self.mux_master_pid is None:
+            self._discover_session_mux_pid_from_proc()
 
     def proxy_call_argv(self) -> list[str]:
         if self.custom_proxy_channel_argv is not None:
@@ -2029,81 +2300,258 @@ class ManagedReadOnlyHybridChannel:
             return False
         try:
             os.kill(pid, 0)
+            # Reap check for zombie processes (`Z`) in `/proc/<pid>/stat` so exited children don't masquerade as alive
+            stat_p = Path(f'/proc/{int(pid)}/stat')
+            if stat_p.is_file():
+                st_txt = stat_p.read_text(encoding='utf-8', errors='replace')
+                rp = st_txt.rfind(')')
+                if rp > 0:
+                    flds = st_txt[rp + 2:].split()
+                    if flds and flds[0] == 'Z':
+                        return False
             return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
+        except OSError:
+            return False
 
-    def cleanup(self) -> dict[str, Any]:
-        if self._cleaned_up:
+    def _is_bound_session_process_alive(self) -> tuple[bool, bool, str]:
+        """Returns `(is_alive, identity_verified, detail)` for `self.mux_master_pid`."""
+        pid = self.mux_master_pid
+        if pid is None or pid <= 0:
+            return False, True, 'no_pid_recorded'
+        if not self._is_pid_alive(pid):
+            return False, True, 'pid_not_alive'
+        snap = self._read_proc_mux_snapshot(pid)
+        if snap is None:
+            if not self._is_pid_alive(pid):
+                return False, True, 'pid_exited_during_proc_read'
+            return True, False, 'pid_alive_but_proc_unreadable'
+        if self.mux_master_identity is not None:
+            exp_ticks = self.mux_master_identity.get('starttimeTicks')
+            if exp_ticks is not None and snap['starttimeTicks'] != exp_ticks:
+                # Original session process already exited; OS reused PID for a newer process
+                return False, True, 'original_session_process_exited_pid_reused_by_newer_process'
+        ok_m, rsn_m = self._matches_this_session_mux(snap)
+        if not ok_m:
+            return True, False, f'unverified_live_pid:{rsn_m}'
+        return True, True, 'session_mux_alive_and_verified'
+
+    def cleanup(self, *, raise_on_failure: bool = False) -> dict[str, Any]:
+        sock_present_now = (self.control_sock is not None and os.path.lexists(str(self.control_sock)))
+        dir_present_now = (self.runtime_dir is not None and os.path.lexists(str(self.runtime_dir)))
+        sess_alive_now, _, _ = self._is_bound_session_process_alive()
+
+        if (
+            self.cleanup_state == 'verified_complete'
+            and not sock_present_now
+            and not dir_present_now
+            and not sess_alive_now
+        ):
             return self.cleanup_audit
-        self._cleaned_up = True
 
-        zero_keys = True
+        self.cleanup_state = 'cleaning'
+        self.cleanup_attempts += 1
+        failure_reasons: list[str] = []
+
+        zero_keys = bool(self.cleanup_audit.get('zeroKeyFilesEverCreatedInTmpfs', True))
         if self.runtime_dir is not None and self.runtime_dir.is_dir():
-            for child in self.runtime_dir.rglob('*'):
-                if child.is_file() and child.name != 'cm_p.sock':
-                    zero_keys = False
-
-        mux_invoked = False
-        mux_exit_rc: int | None = None
-        if self.use_ssh_control_master and self.control_sock is not None and self.control_sock.exists():
-            if self.mux_master_pid is None:
-                self._query_mux_master_pid()
-            mux_invoked = True
-            p_ex = subprocess.run(
-                ['ssh', '-F', '/dev/null', '-O', 'exit', '-o', f'ControlPath={self.control_sock}', self.proxy_target],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            mux_exit_rc = p_ex.returncode
-
-        if self.mux_master_pid is not None:
-            dl = time.monotonic() + 0.5
-            while time.monotonic() < dl and self._is_pid_alive(self.mux_master_pid):
-                time.sleep(0.02)
-            if self._is_pid_alive(self.mux_master_pid):
-                try:
-                    os.kill(self.mux_master_pid, signal.SIGTERM)
-                except OSError:
-                    pass
-                dl2 = time.monotonic() + 0.3
-                while time.monotonic() < dl2 and self._is_pid_alive(self.mux_master_pid):
-                    time.sleep(0.02)
-
-        if self.control_sock is not None and self.control_sock.exists():
             try:
-                self.control_sock.unlink()
-            except OSError:
-                pass
+                for child in self.runtime_dir.rglob('*'):
+                    if child.is_file() and child.name != 'cm_p.sock':
+                        zero_keys = False
+            except OSError as exc:
+                self._diagnostics_log.append(f'runtime_dir_scan_oserror:{type(exc).__name__}')
 
-        if self.runtime_dir is not None and self.runtime_dir.exists():
-            shutil.rmtree(self.runtime_dir, ignore_errors=True)
+        mux_invoked = bool(self.cleanup_audit.get('muxExitInvoked', False))
+        mux_timed_out = bool(self.cleanup_audit.get('muxExitTimedOut', False))
+        mux_exit_rc: int | None = self.cleanup_audit.get('muxExitReturnCode')
+        pid_identity_verified: bool | None = self.mux_master_identity is not None
 
-        if self._prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, self._prev_sigterm)
-        if self._prev_sigint is not None:
-            signal.signal(signal.SIGINT, self._prev_sigint)
+        try:
+            # 1. Bounded `ssh -O check` / `/proc` discovery & bounded `ssh -O exit`
+            if self.use_ssh_control_master and self.control_sock is not None and os.path.lexists(str(self.control_sock)):
+                self._had_active_control_sock = True
+                if self.mux_master_pid is None:
+                    self._query_mux_master_pid()
+                if self.mux_master_pid is None:
+                    self._discover_session_mux_pid_from_proc()
 
-        pid_dead = (not self._is_pid_alive(self.mux_master_pid)) if self.mux_master_pid is not None else None
-        self.cleanup_audit = {
-            'channelMode': 'real_openssh_control_master' if self.use_ssh_control_master else 'custom_argv_non_ssh_simulation_no_control_master',
-            'cleanedUp': True,
-            'muxExitInvoked': mux_invoked,
-            'muxExitReturnCode': mux_exit_rc,
-            'muxMasterPidRecorded': self.mux_master_pid,
-            'muxMasterPidTerminated': pid_dead,
-            'controlSocketRemoved': (self.control_sock is None or not self.control_sock.exists()),
-            'runtimeTmpfsDirRemoved': (self.runtime_dir is None or not self.runtime_dir.exists()),
-            'zeroKeyFilesEverCreatedInTmpfs': zero_keys,
-        }
+                mux_invoked = True
+                try:
+                    p_ex = subprocess.run(
+                        ['ssh', '-F', '/dev/null', '-O', 'exit', '-o', f'ControlPath={self.control_sock}', self.proxy_target],
+                        env=self.proxy_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.mux_exit_timeout_sec,
+                        check=False,
+                    )
+                    mux_exit_rc = p_ex.returncode
+                    mux_timed_out = False
+                    if mux_exit_rc == 0:
+                        self._unidentified_mux_exit_failure = False
+                    elif self.mux_master_pid is None:
+                        self._discover_session_mux_pid_from_proc()
+                        if self.mux_master_pid is None and self.last_mux_establish_rc == 0:
+                            self._unidentified_mux_exit_failure = True
+                            self._diagnostics_log.append(f'mux_exit_nonzero_rc_{mux_exit_rc}_without_identified_pid')
+                except subprocess.TimeoutExpired:
+                    mux_timed_out = True
+                    self._diagnostics_log.append(f'mux_exit_timeout:{self.mux_exit_timeout_sec}s')
+                    if self.mux_master_pid is None:
+                        self._discover_session_mux_pid_from_proc()
+                    if self.mux_master_pid is None:
+                        self._unidentified_mux_exit_failure = True
+                except OSError as exc:
+                    self._diagnostics_log.append(f'mux_exit_oserror:{type(exc).__name__}')
+                    if self.mux_master_pid is None:
+                        self._discover_session_mux_pid_from_proc()
+                    if self.mux_master_pid is None:
+                        self._unidentified_mux_exit_failure = True
+
+            # 2. Terminate master process ONLY after verifying it belongs to THIS session!
+            if self.mux_master_pid is not None:
+                alive1, ver1, det1 = self._is_bound_session_process_alive()
+                pid_identity_verified = ver1
+                if alive1 and not ver1:
+                    self._diagnostics_log.append(f'refused_signal_unverified_pid:{self.mux_master_pid}:{det1}')
+                    failure_reasons.append(f'unverified_pid_refused_signal:{self.mux_master_pid}:{det1}')
+                elif alive1 and ver1:
+                    dl = time.monotonic() + self.mux_term_wait_sec
+                    while time.monotonic() < dl:
+                        al_w, _, _ = self._is_bound_session_process_alive()
+                        if not al_w:
+                            break
+                        time.sleep(0.02)
+
+                    al2, ver2, _ = self._is_bound_session_process_alive()
+                    if al2 and ver2:
+                        try:
+                            os.kill(self.mux_master_pid, signal.SIGTERM)
+                            self._diagnostics_log.append(f'sent_sigterm_to_verified_mux_pid:{self.mux_master_pid}')
+                        except OSError as exc:
+                            self._diagnostics_log.append(f'sigterm_oserror:{type(exc).__name__}')
+                        dl2 = time.monotonic() + self.mux_kill_wait_sec
+                        while time.monotonic() < dl2:
+                            al_w2, _, _ = self._is_bound_session_process_alive()
+                            if not al_w2:
+                                break
+                            time.sleep(0.02)
+
+                    al3, ver3, _ = self._is_bound_session_process_alive()
+                    if al3 and ver3:
+                        try:
+                            os.kill(self.mux_master_pid, signal.SIGKILL)
+                            self._diagnostics_log.append(f'sent_sigkill_to_verified_mux_pid:{self.mux_master_pid}')
+                        except OSError as exc:
+                            self._diagnostics_log.append(f'sigkill_oserror:{type(exc).__name__}')
+                        dl3 = time.monotonic() + self.mux_kill_wait_sec
+                        while time.monotonic() < dl3:
+                            al_w3, _, _ = self._is_bound_session_process_alive()
+                            if not al_w3:
+                                break
+                            time.sleep(0.02)
+
+                # Once a verified session PID is confirmed dead, clear any earlier unidentified-exit latch
+                al_fin, ver_fin, _ = self._is_bound_session_process_alive()
+                if not al_fin and ver_fin and self.mux_master_identity is not None:
+                    self._unidentified_mux_exit_failure = False
+
+            # 3. Remove control socket & runtime tmpfs directory even if step 1/2 timed out or failed
+            if self.control_sock is not None and os.path.lexists(str(self.control_sock)):
+                try:
+                    self.control_sock.unlink()
+                except OSError as exc:
+                    self._diagnostics_log.append(f'control_sock_unlink_failed:{type(exc).__name__}')
+
+            if self.runtime_dir is not None and os.path.lexists(str(self.runtime_dir)):
+                rmtree_errs: list[str] = []
+
+                def _on_rm_err(_fn: Any, _path: Any, exc_info: Any) -> None:
+                    et = exc_info[0].__name__ if exc_info and exc_info[0] else 'OSError'
+                    rmtree_errs.append(et)
+
+                shutil.rmtree(self.runtime_dir, ignore_errors=False, onerror=_on_rm_err)
+                if rmtree_errs:
+                    self._diagnostics_log.append(f"runtime_dir_rmtree_errors:{','.join(rmtree_errs[:3])}")
+        finally:
+            # 4. Physical post-cleanup verification of process, socket, and tmpfs directory disappearance
+            sock_removed = (self.control_sock is None or not os.path.lexists(str(self.control_sock)))
+            dir_removed = (self.runtime_dir is None or not os.path.lexists(str(self.runtime_dir)))
+            if not sock_removed:
+                failure_reasons.append('control_socket_still_exists')
+            if not dir_removed:
+                failure_reasons.append('runtime_tmpfs_dir_still_exists')
+            if not zero_keys:
+                failure_reasons.append('unexpected_non_socket_file_detected_in_tmpfs')
+
+            pid_dead: bool | None = None
+            if self.mux_master_pid is not None:
+                al_end, ver_end, det_end = self._is_bound_session_process_alive()
+                pid_identity_verified = ver_end
+                if al_end:
+                    pid_dead = False
+                    if ver_end:
+                        failure_reasons.append(f'mux_master_pid_still_alive:{self.mux_master_pid}')
+                    elif not any(r.startswith('unverified_pid_refused_signal:') for r in failure_reasons):
+                        failure_reasons.append(f'unverified_pid_refused_signal:{self.mux_master_pid}:{det_end}')
+                else:
+                    pid_dead = True
+            elif self._unidentified_mux_exit_failure:
+                # Re-check `/proc` one last time in case a late-discovered session mux process is still running
+                late_pid = self._discover_session_mux_pid_from_proc()
+                if late_pid is not None:
+                    pid_dead = False
+                    failure_reasons.append(f'late_discovered_mux_master_still_alive:{late_pid}')
+                else:
+                    pid_identity_verified = False
+                    failure_reasons.append('mux_master_identity_unknown_after_exit_failure')
+
+            ok_all = (len(failure_reasons) == 0 and sock_removed and dir_removed and zero_keys)
+            self.cleanup_state = 'verified_complete' if ok_all else 'retryable_failure'
+            if ok_all:
+                self._restore_signal_handlers()
+
+            self.cleanup_audit = {
+                'ok': ok_all,
+                'cleanupState': self.cleanup_state,
+                'verifiedComplete': ok_all,
+                'cleanupAttempts': self.cleanup_attempts,
+                'channelMode': 'real_openssh_control_master' if self.use_ssh_control_master else 'custom_argv_non_ssh_simulation_no_control_master',
+                'cleanedUp': ok_all,
+                'muxExitInvoked': mux_invoked,
+                'muxExitTimedOut': mux_timed_out,
+                'muxExitReturnCode': mux_exit_rc,
+                'muxMasterPidRecorded': self.mux_master_pid,
+                'muxMasterIdentityVerified': pid_identity_verified,
+                'muxMasterPidTerminated': pid_dead,
+                'controlSocketRemoved': sock_removed,
+                'runtimeTmpfsDirRemoved': dir_removed,
+                'zeroKeyFilesEverCreatedInTmpfs': zero_keys,
+                'failureReasons': failure_reasons,
+                'diagnostics': list(self._diagnostics_log),
+            }
+
+        if raise_on_failure and not self.cleanup_audit['ok']:
+            raise ChannelCleanupError(
+                f"hybrid_channel_cleanup_failed:{';'.join(self.cleanup_audit['failureReasons'])}",
+                audit=self.cleanup_audit,
+            )
         return self.cleanup_audit
 
     def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
-        self.cleanup()
+        try:
+            audit = self.cleanup(raise_on_failure=False)
+        finally:
+            self._restore_signal_handlers()
+        if not audit['ok'] and _exc_type is None:
+            raise ChannelCleanupError(
+                f"hybrid_channel_cleanup_unverified_or_residue:{';'.join(audit['failureReasons'])}",
+                audit=audit,
+            )
 
 
 def main() -> int:
