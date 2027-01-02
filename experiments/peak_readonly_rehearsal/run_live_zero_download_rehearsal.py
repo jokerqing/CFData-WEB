@@ -98,7 +98,13 @@ CST = timezone(timedelta(hours=8))
 _RAW_IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 
 # Immutable formal acceptance constants (NEVER overridden by CLI flags or untrusted document fields!)
+FORMAL_TARGET_DURATION_SEC: float = 960.0
 FORMAL_MIN_CONTINUOUS_DURATION_SEC: float = 900.0
+FORMAL_CYCLE_INTERVAL_SEC: float = 4.0
+FORMAL_MAX_ALLOWED_JITTER_SEC: float = 2.0
+FORMAL_MAX_ADJACENT_GAP_SEC: float = 6.0
+FORMAL_TARGET_PAIRS: int = 240
+FORMAL_MIN_EXPECTED_ITERATIONS: int = 151
 FORMAL_MAX_CLOCK_OFFSET_MS: float = 200.0
 FORMAL_MAX_SESSION_DRIFT_MS: float = 50.0
 FORMAL_MAX_CALL_ELAPSED_MS: float = 750.0
@@ -117,6 +123,10 @@ REQUIRED_ROW_KEYS: tuple[str, ...] = (
     'callType',
     'elapsedMs',
     'over750Ms',
+    'rawHostOk',
+    'sandwichConsistent',
+    'watchdogTimerStateKnown',
+    'watchdogActive',
     'dualEndClockBrackets',
     'timingSources',
     'clockBoundsEvaluation',
@@ -130,6 +140,18 @@ REQUIRED_ROW_KEYS: tuple[str, ...] = (
     'isCollectionFault',
     'collectionFaultReasons',
 )
+
+
+def is_strict_bool(val: Any) -> bool:
+    return type(val) is bool
+
+
+def is_strict_bool_false(val: Any) -> bool:
+    return type(val) is bool and val is False
+
+
+def is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
 def is_strict_bool_true(val: Any) -> bool:
@@ -456,32 +478,228 @@ def _is_wd_tick_in_progress_from_row(row: dict[str, Any]) -> bool:
     tss = row.get('timerSubStates') if isinstance(row.get('timerSubStates'), dict) else {}
     wd_t = tss.get('cf-haproxy-watchdog.timer') if isinstance(tss, dict) else None
     wd_s = tss.get('cf-haproxy-watchdog.service') if isinstance(tss, dict) else None
-    if not isinstance(wd_t, dict) or wd_t.get('active') is not True:
+    if not isinstance(wd_t, dict) or not is_strict_bool_true(wd_t.get('active')):
         return False
     return bool(
-        row.get('watchdogActive') is True
+        is_strict_bool_true(row.get('watchdogActive'))
         or wd_t.get('subState') == 'running'
         or (isinstance(wd_s, dict) and wd_s.get('activeState') in ('activating', 'active', 'deactivating'))
     )
 
 
+def _is_synthetic_rehearsal_declaration(report_doc: dict[str, Any]) -> bool:
+    mode_l = str(report_doc.get('modeLabel') or '').strip().lower()
+    cli_l = str(report_doc.get('executionClientAndSshMethod') or '').strip().lower()
+    if 'dedicated-identity host-verified' in cli_l or 'live_host' in mode_l:
+        return False
+    synth_tokens = ('synthetic', 'offline', 'isolated', 'fixture', 'cli_verify', 'simulated', 'selftest')
+    return any(tok in mode_l or tok in cli_l for tok in synth_tokens)
+
+
+def build_synthetic_fixture_channel_audit() -> dict[str, Any]:
+    return {
+        'evidenceOrigin': 'synthetic_offline_fixture',
+        'isLiveHostEvidence': False,
+        'substitutesLiveHostAcceptance': False,
+        'securityVerification': {
+            'channelMode': 'synthetic_in_process_fixture_no_ssh',
+            'strictHostKeyChecking': 'not_applicable_synthetic_fixture',
+            'privateKeyCopied': False,
+            'defaultIdentityFallbackDisabled': True,
+        },
+        'cleanupVerification': {
+            'ok': True,
+            'cleanupState': 'verified_complete',
+            'verifiedComplete': True,
+            'cleanupAttempts': 1,
+            'channelMode': 'synthetic_in_process_fixture_no_ssh',
+            'cleanedUp': True,
+            'muxExitInvoked': False,
+            'muxExitTimedOut': False,
+            'muxExitReturnCode': None,
+            'muxMasterPidRecorded': None,
+            'muxMasterIdentityVerified': None,
+            'muxMasterPidTerminated': None,
+            'controlSocketRemoved': True,
+            'runtimeTmpfsDirRemoved': True,
+            'zeroKeyFilesEverCreatedInTmpfs': True,
+            'failureReasons': [],
+            'diagnostics': [],
+        },
+    }
+
+
+def validate_channel_security_and_cleanup_audit(
+    report_doc: dict[str, Any],
+    *,
+    require_live_host_evidence: bool = False,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Strictly validate `channelSecurityAndCleanupAudit` presence, schema, self-consistency, zero residue,
+    and explicit distinction between synthetic offline fixtures and live OpenSSH ControlMaster evidence."""
+    errs: list[str] = []
+    ch_aud = report_doc.get('channelSecurityAndCleanupAudit')
+    if not isinstance(ch_aud, dict) or len(ch_aud) == 0:
+        return False, ['missing_or_empty_channelSecurityAndCleanupAudit'], {
+            'evidenceOrigin': None,
+            'isLiveHostEvidence': False,
+        }
+
+    origin = ch_aud.get('evidenceOrigin')
+    is_live = ch_aud.get('isLiveHostEvidence')
+    sub_live = ch_aud.get('substitutesLiveHostAcceptance')
+    sec = ch_aud.get('securityVerification')
+    cu = ch_aud.get('cleanupVerification')
+
+    allowed_origins = (
+        'synthetic_offline_fixture',
+        'loopback_openssh_control_master_selftest',
+        'live_host_openssh_control_master',
+    )
+    if not isinstance(origin, str) or origin not in allowed_origins:
+        errs.append(f'invalid_or_missing_channel_evidenceOrigin:{origin!r}')
+    if not is_strict_bool(is_live):
+        errs.append('channel_isLiveHostEvidence_missing_or_not_bool')
+    if not is_strict_bool(sub_live):
+        errs.append('channel_substitutesLiveHostAcceptance_missing_or_not_bool')
+    if not isinstance(sec, dict) or len(sec) == 0:
+        errs.append('missing_or_empty_channel_securityVerification')
+        sec = {}
+    if not isinstance(cu, dict) or len(cu) == 0:
+        errs.append('missing_or_empty_channel_cleanupVerification')
+        cu = {}
+
+    # Strict cleanup invariants across ALL modes (zero failure, zero socket/dir/key residue)
+    for req_true_k in (
+        'ok',
+        'verifiedComplete',
+        'cleanedUp',
+        'controlSocketRemoved',
+        'runtimeTmpfsDirRemoved',
+        'zeroKeyFilesEverCreatedInTmpfs',
+    ):
+        if not is_strict_bool_true(cu.get(req_true_k)):
+            errs.append(f'cleanupVerification_{req_true_k}_not_strict_true')
+    if cu.get('cleanupState') != 'verified_complete':
+        errs.append(f"cleanupVerification_state_not_verified_complete:{cu.get('cleanupState')!r}")
+    if not is_strict_nonneg_int(cu.get('cleanupAttempts')) or int(cu['cleanupAttempts']) < 1:
+        errs.append('cleanupVerification_invalid_cleanupAttempts')
+    f_rsns = cu.get('failureReasons')
+    if not isinstance(f_rsns, list):
+        errs.append('cleanupVerification_failureReasons_not_list')
+    elif len(f_rsns) > 0:
+        errs.append(f"cleanupVerification_nonempty_failureReasons:{','.join(str(x) for x in f_rsns[:4])}")
+    if not isinstance(cu.get('diagnostics'), list):
+        errs.append('cleanupVerification_diagnostics_not_list')
+
+    sec_mode = sec.get('channelMode')
+    cu_mode = cu.get('channelMode')
+    if not isinstance(sec_mode, str) or not sec_mode or sec_mode != cu_mode:
+        errs.append(f'channelMode_mismatch_or_missing:sec={sec_mode!r}_vs_cleanup={cu_mode!r}')
+    if not is_strict_bool_false(sec.get('privateKeyCopied')):
+        errs.append('securityVerification_privateKeyCopied_must_be_false')
+    if not is_strict_bool_true(sec.get('defaultIdentityFallbackDisabled')):
+        errs.append('securityVerification_defaultIdentityFallbackDisabled_must_be_true')
+
+    if origin == 'synthetic_offline_fixture':
+        if not is_strict_bool_false(is_live):
+            errs.append('synthetic_fixture_cannot_claim_isLiveHostEvidence_true')
+        if not is_strict_bool_false(sub_live):
+            errs.append('synthetic_fixture_cannot_claim_substitutesLiveHostAcceptance_true')
+        if sec_mode != 'synthetic_in_process_fixture_no_ssh':
+            errs.append(f'synthetic_fixture_invalid_channelMode:{sec_mode!r}')
+        if not is_strict_bool_false(cu.get('muxExitInvoked')) or not is_strict_bool_false(cu.get('muxExitTimedOut')):
+            errs.append('synthetic_fixture_contradictory_mux_exit_flags')
+        for none_k in ('muxExitReturnCode', 'muxMasterPidRecorded', 'muxMasterIdentityVerified', 'muxMasterPidTerminated'):
+            if cu.get(none_k) is not None:
+                errs.append(f'synthetic_fixture_unexpected_non_null_{none_k}')
+        if not _is_synthetic_rehearsal_declaration(report_doc):
+            errs.append('live_rehearsal_declaration_cannot_use_synthetic_offline_fixture_channel_audit')
+    elif origin in ('loopback_openssh_control_master_selftest', 'live_host_openssh_control_master'):
+        expect_live = (origin == 'live_host_openssh_control_master')
+        if is_live is not expect_live:
+            errs.append(f'channel_isLiveHostEvidence_inconsistent_with_origin:{origin}')
+        if not expect_live and not is_strict_bool_false(sub_live):
+            errs.append('loopback_selftest_cannot_claim_substitutesLiveHostAcceptance_true')
+        if expect_live and _is_synthetic_rehearsal_declaration(report_doc):
+            errs.append('synthetic_rehearsal_declaration_cannot_claim_live_host_openssh_evidence')
+        if sec_mode != 'real_openssh_control_master':
+            errs.append(f'openssh_evidence_requires_real_openssh_control_master_mode:got_{sec_mode!r}')
+        if sec.get('strictHostKeyChecking') != 'yes':
+            errs.append('openssh_evidence_missing_strictHostKeyChecking_yes')
+        tmpfs_v = sec.get('tmpfsRuntimeVerification')
+        if not isinstance(tmpfs_v, dict) or tmpfs_v.get('fsType') != 'tmpfs' or tmpfs_v.get('mode') != '0700':
+            errs.append('openssh_evidence_invalid_tmpfsRuntimeVerification')
+        cred_v = sec.get('sshCredentialAndHostKeyVerification')
+        if not isinstance(cred_v, dict) or len(cred_v) == 0:
+            errs.append('openssh_evidence_missing_sshCredentialAndHostKeyVerification')
+        if not is_strict_bool_true(cu.get('muxExitInvoked')):
+            errs.append('openssh_evidence_muxExitInvoked_must_be_true')
+        if not is_strict_bool(cu.get('muxExitTimedOut')):
+            errs.append('openssh_evidence_muxExitTimedOut_not_bool')
+        elif cu.get('muxExitTimedOut') is False and cu.get('muxExitReturnCode') != 0:
+            errs.append(f"openssh_evidence_nonzero_muxExitReturnCode:{cu.get('muxExitReturnCode')!r}")
+        if not is_strict_nonneg_int(cu.get('muxMasterPidRecorded')) or int(cu['muxMasterPidRecorded']) <= 0:
+            errs.append('openssh_evidence_missing_muxMasterPidRecorded')
+        if not is_strict_bool_true(cu.get('muxMasterIdentityVerified')):
+            errs.append('openssh_evidence_muxMasterIdentityVerified_not_true')
+        if not is_strict_bool_true(cu.get('muxMasterPidTerminated')):
+            errs.append('openssh_evidence_muxMasterPidTerminated_not_true')
+        all_r = (
+            list(report_doc.get('observeRows') or [])
+            + list(report_doc.get('emptyReadbackRows') or [])
+            + list(report_doc.get('nonemptyReadbackRows') or [])
+        )
+        for idx_r, r_chk in enumerate(all_r):
+            leg_m = r_chk.get('sshLegMetrics') if isinstance(r_chk, dict) else None
+            if not isinstance(leg_m, dict) or not is_strict_bool_true(leg_m.get('proxyLegOk')) or not is_strict_bool_true(leg_m.get('measLegOk')):
+                errs.append(f'openssh_evidence_row_{idx_r}_missing_verified_sshLegMetrics')
+                break
+
+    if require_live_host_evidence and (origin != 'live_host_openssh_control_master' or not is_strict_bool_true(is_live)):
+        errs.append(f'live_host_evidence_required_rejected_origin:{origin!r}')
+
+    return len(errs) == 0, errs, {
+        'evidenceOrigin': origin if isinstance(origin, str) else None,
+        'isLiveHostEvidence': bool(is_strict_bool_true(is_live) and origin == 'live_host_openssh_control_master'),
+    }
+
+
 def _verify_row_reclassification_legitimacy(row: dict[str, Any]) -> tuple[bool, str]:
-    if row.get('outcomeClassification') == 'COLLECTION_FAULT' or row.get('isCollectionFault') is True:
-        return False, f"row_marked_collection_fault:{row.get('collectionFaultReasons')}"
-    if row.get('collectionFaultReasons'):
-        return False, f"nonempty_collectionFaultReasons:{row.get('collectionFaultReasons')}"
-    if 'rawHostOk' in row and row.get('rawHostOk') is not True:
-        return False, 'raw_host_ok_false'
-    if 'sandwichConsistent' in row and row.get('sandwichConsistent') is False:
-        return False, 'sandwich_inconsistent'
+    if not is_strict_bool_false(row.get('isCollectionFault')):
+        return False, f"row_isCollectionFault_not_strict_false:{row.get('isCollectionFault')!r}"
+    if row.get('outcomeClassification') not in ('EXPECTED_REJECTION', 'TECHNICAL_GATES_READY_AWAITING_AUTH'):
+        return False, f"row_invalid_or_fault_outcomeClassification:{row.get('outcomeClassification')!r}"
+    c_rsns = row.get('collectionFaultReasons')
+    if not isinstance(c_rsns, list) or len(c_rsns) != 0:
+        return False, f'row_collectionFaultReasons_invalid_or_nonempty:{c_rsns!r}'
+    if not is_strict_bool_false(row.get('over750Ms')):
+        return False, f"row_over750Ms_not_strict_false:{row.get('over750Ms')!r}"
+    if not is_strict_bool_true(row.get('rawHostOk')):
+        return False, f"rawHostOk_missing_or_not_strict_true:{row.get('rawHostOk')!r}"
+    if not is_strict_bool_true(row.get('sandwichConsistent')):
+        return False, f"sandwichConsistent_missing_or_not_strict_true:{row.get('sandwichConsistent')!r}"
+    if not is_strict_bool(row.get('watchdogActive')):
+        return False, f"watchdogActive_missing_or_not_bool:{row.get('watchdogActive')!r}"
+    if 'watchdogTimerStateKnown' not in row or not is_strict_bool(row.get('watchdogTimerStateKnown')):
+        return False, f"watchdogTimerStateKnown_missing_or_not_bool:{row.get('watchdogTimerStateKnown')!r}"
 
     wd_running = _is_wd_tick_in_progress_from_row(row)
-    if 'watchdogTimerStateKnown' in row and row.get('watchdogTimerStateKnown') is False and not wd_running:
+    if row.get('watchdogTimerStateKnown') is False and not wd_running:
         return False, 'watchdog_timer_state_unknown_while_timer_not_running'
 
-    gen_roll = bool((row.get('generationRolloverState') or {}).get('proxyStatusVsWatchdogRolloverInProgress') is True)
-    suppressed = row.get('suppressedRawFaultCandidates') or []
-    for cand in suppressed:
+    if not is_strict_bool(row.get('reclassificationApplied')):
+        return False, 'reclassificationApplied_not_bool'
+    if not isinstance(row.get('reclassificationBasis'), list):
+        return False, 'reclassificationBasis_not_list'
+
+    gen_roll = bool(
+        isinstance(row.get('generationRolloverState'), dict)
+        and is_strict_bool_true(row['generationRolloverState'].get('proxyStatusVsWatchdogRolloverInProgress'))
+    )
+    suppressed = row.get('suppressedRawFaultCandidates')
+    if suppressed is not None and not isinstance(suppressed, list):
+        return False, 'suppressedRawFaultCandidates_not_list'
+    for cand in (suppressed or []):
         cs = str(cand)
         if 'watchdog_timer_state_unknown' in cs or 'watchdogTimerStateKnown_missing_or_false' in cs:
             if not wd_running:
@@ -497,8 +715,26 @@ def _verify_row_reclassification_legitimacy(row: dict[str, Any]) -> tuple[bool, 
         return False, 'missing_ledgerCursors_dict'
     if not is_strict_bool_true(lc_chk.get('proxySnapshotConsistent')) or not is_strict_bool_true(lc_chk.get('measSnapshotConsistent')):
         return False, 'missing_or_non_true_row_snapshot_consistency_marker'
-    if row.get('reclassificationApplied') and not (row.get('reclassificationBasis') or []):
+    if row.get('reclassificationApplied') and len(row['reclassificationBasis']) == 0:
         return False, 'reclassification_applied_without_basis'
+
+    ctype = row.get('callType')
+    if ctype == 'observe':
+        five_rt = row.get('fiveRouteFields')
+        gv = row.get('gateVerdicts')
+        if (
+            not isinstance(five_rt, dict)
+            or 'activeBackup' not in five_rt
+            or five_rt.get('activeBackup') == '<MISSING>'
+            or not isinstance(five_rt.get('upPrimaries'), list)
+        ):
+            return False, 'observe_row_missing_or_invalid_fiveRouteFields'
+        if not isinstance(gv, dict) or not is_strict_bool_false(gv.get('onlineExperimentAuthorized')):
+            return False, 'observe_row_missing_or_invalid_gateVerdicts'
+    elif ctype == 'nonempty_readback':
+        vrecs = row.get('verifiedRecords')
+        if not isinstance(vrecs, list) or len(vrecs) == 0:
+            return False, 'nonempty_readback_row_missing_verifiedRecords'
     return True, 'ok'
 
 
@@ -534,39 +770,112 @@ def _evaluate_raw_rows_with_fixed_rules(
         reasons.append('onlineExperimentAuthorized_must_be_false')
 
     if enforce_untampered_doc_thresholds:
-        doc_acc = report_doc.get('acceptanceEvaluation')
-        if isinstance(doc_acc, dict) and isinstance(doc_acc.get('thresholds'), dict):
-            d_thr = doc_acc['thresholds']
-            if 'minContinuousDurationSec' in d_thr and float(d_thr['minContinuousDurationSec']) < FORMAL_MIN_CONTINUOUS_DURATION_SEC:
-                reasons.append(f"lowered_formal_duration_threshold_in_document:{d_thr['minContinuousDurationSec']}s_lt_900.0s")
-            if 'requireEveningPeak19To23Cst120sWatchdog' in d_thr and d_thr['requireEveningPeak19To23Cst120sWatchdog'] is not True:
-                reasons.append('disabled_formal_evening_peak_requirement_in_document')
+        if 'acceptanceEvaluation' in report_doc:
+            doc_acc = report_doc.get('acceptanceEvaluation')
+            if not isinstance(doc_acc, dict) or not isinstance(doc_acc.get('thresholds'), dict) or len(doc_acc['thresholds']) == 0:
+                reasons.append('missing_or_empty_acceptanceEvaluation_thresholds')
+            else:
+                d_thr = doc_acc['thresholds']
+                req_thr_keys = (
+                    'minContinuousDurationSec',
+                    'cycleIntervalSec',
+                    'allowedJitterSec',
+                    'maxAllowedAdjacentGapSec',
+                    'minExpectedIterations',
+                    'maxDualHostWorstOffsetMs',
+                    'maxSessionCumulativeAbsDriftMs',
+                    'maxPerCallElapsedMs',
+                    'requireEveningPeak19To23Cst120sWatchdog',
+                )
+                miss_thr = [k for k in req_thr_keys if k not in d_thr]
+                if miss_thr:
+                    reasons.append(f"missing_required_threshold_keys:{','.join(miss_thr)}")
+                else:
+                    if not is_finite_number(d_thr.get('minContinuousDurationSec')) or float(d_thr['minContinuousDurationSec']) < FORMAL_MIN_CONTINUOUS_DURATION_SEC:
+                        reasons.append(f"lowered_formal_duration_threshold_in_document:{d_thr.get('minContinuousDurationSec')}s_lt_900.0s")
+                    if not is_finite_number(d_thr.get('cycleIntervalSec')) or abs(float(d_thr['cycleIntervalSec']) - FORMAL_CYCLE_INTERVAL_SEC) > 1e-6:
+                        reasons.append(f"non_formal_cycleIntervalSec_threshold_in_document:{d_thr.get('cycleIntervalSec')}")
+                    if not is_finite_number(d_thr.get('allowedJitterSec')) or not (0.0 <= float(d_thr['allowedJitterSec']) <= FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6):
+                        reasons.append(f"non_formal_allowedJitterSec_threshold_in_document:{d_thr.get('allowedJitterSec')}")
+                    if not is_finite_number(d_thr.get('maxAllowedAdjacentGapSec')) or float(d_thr['maxAllowedAdjacentGapSec']) > FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6:
+                        reasons.append(f"non_formal_maxAllowedAdjacentGapSec_threshold_in_document:{d_thr.get('maxAllowedAdjacentGapSec')}")
+                    if not is_strict_nonneg_int(d_thr.get('minExpectedIterations')) or int(d_thr['minExpectedIterations']) < FORMAL_MIN_EXPECTED_ITERATIONS:
+                        reasons.append(f"lowered_minExpectedIterations_threshold_in_document:{d_thr.get('minExpectedIterations')}")
+                    if not is_finite_number(d_thr.get('maxDualHostWorstOffsetMs')) or not (0.0 < float(d_thr['maxDualHostWorstOffsetMs']) <= FORMAL_MAX_CLOCK_OFFSET_MS):
+                        reasons.append('invalid_maxDualHostWorstOffsetMs_threshold')
+                    if not is_finite_number(d_thr.get('maxSessionCumulativeAbsDriftMs')) or not (0.0 < float(d_thr['maxSessionCumulativeAbsDriftMs']) <= FORMAL_MAX_SESSION_DRIFT_MS):
+                        reasons.append('invalid_maxSessionCumulativeAbsDriftMs_threshold')
+                    if not is_finite_number(d_thr.get('maxPerCallElapsedMs')) or not (0.0 < float(d_thr['maxPerCallElapsedMs']) <= FORMAL_MAX_CALL_ELAPSED_MS):
+                        reasons.append('invalid_maxPerCallElapsedMs_threshold')
+                    if not is_strict_bool_true(d_thr.get('requireEveningPeak19To23Cst120sWatchdog')):
+                        reasons.append('disabled_formal_evening_peak_requirement_in_document')
+                    if 'targetDurationSec' in d_thr and (not is_finite_number(d_thr['targetDurationSec']) or abs(float(d_thr['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6):
+                        reasons.append(f"non_formal_targetDurationSec_threshold:{d_thr.get('targetDurationSec')}")
+                    if 'targetPairs' in d_thr and d_thr.get('targetPairs') != FORMAL_TARGET_PAIRS:
+                        reasons.append(f"non_formal_targetPairs_threshold:{d_thr.get('targetPairs')}")
 
-    # 2. Polling contract & allowed jitter bounds
-    p_contract = report_doc.get('pollingContract') if isinstance(report_doc.get('pollingContract'), dict) else {}
-    eff_cycle = (
-        float(cycle_interval_sec)
-        if cycle_interval_sec is not None
-        else float(p_contract.get('cycleIntervalSec') or 4.0)
-    )
-    eff_jitter = (
-        float(allowed_jitter_sec)
-        if allowed_jitter_sec is not None
-        else float(
-            p_contract['allowedJitterSec']
-            if 'allowedJitterSec' in p_contract and p_contract['allowedJitterSec'] is not None
-            else default_allowed_jitter_sec(eff_cycle)
+    # 2. Polling contract & allowed jitter bounds (NEVER rely on fallback defaults when contract is empty/missing!)
+    p_contract_raw = report_doc.get('pollingContract')
+    p_contract_present = isinstance(p_contract_raw, dict) and len(p_contract_raw) > 0
+    p_contract = p_contract_raw if p_contract_present else {}
+    if enforce_untampered_doc_thresholds:
+        if (
+            not p_contract_present
+            or not is_finite_number(p_contract.get('cycleIntervalSec'))
+            or not is_finite_number(p_contract.get('allowedJitterSec'))
+            or not is_finite_number(p_contract.get('maxAllowedAdjacentGapSec'))
+        ):
+            reasons.append('missing_or_incomplete_pollingContract')
+            polling_contract_ok = False
+            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
+            eff_jitter = FORMAL_MAX_ALLOWED_JITTER_SEC
+        else:
+            doc_cyc = float(p_contract['cycleIntervalSec'])
+            doc_jit = float(p_contract['allowedJitterSec'])
+            doc_gap = float(p_contract['maxAllowedAdjacentGapSec'])
+            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
+            eff_jitter = min(FORMAL_MAX_ALLOWED_JITTER_SEC, max(0.0, doc_jit))
+            polling_contract_ok = (
+                abs(doc_cyc - FORMAL_CYCLE_INTERVAL_SEC) <= 1e-6
+                and 0.0 <= doc_jit <= FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6
+                and abs(doc_gap - (doc_cyc + doc_jit)) <= 1e-3
+                and doc_gap <= FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6
+                and ('targetDurationSec' not in p_contract or (is_finite_number(p_contract['targetDurationSec']) and abs(float(p_contract['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) <= 1e-6))
+                and ('targetPairs' not in p_contract or p_contract.get('targetPairs') == FORMAL_TARGET_PAIRS)
+            )
+            if not polling_contract_ok:
+                reasons.append(
+                    f'non_formal_polling_contract:cycle={doc_cyc}s(need_4.0s),jitter={doc_jit}s(need_<=2.0s),gap={doc_gap}s'
+                )
+        ts_top = report_doc.get('timeSpan')
+        if not isinstance(ts_top, dict) or not is_finite_number(ts_top.get('targetDurationSec')) or abs(float(ts_top['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6:
+            reasons.append(f"non_formal_or_missing_targetDurationSec:{(ts_top or {}).get('targetDurationSec') if isinstance(ts_top, dict) else None}_need_960.0s")
+            polling_contract_ok = False
+    else:
+        eff_cycle = (
+            float(cycle_interval_sec)
+            if cycle_interval_sec is not None
+            else (float(p_contract['cycleIntervalSec']) if is_finite_number(p_contract.get('cycleIntervalSec')) else 4.0)
         )
-    )
-    max_legal_jitter = round(max(2.5, 0.75 * max(0.1, eff_cycle)), 3)
-    polling_contract_ok = (
-        math.isfinite(eff_cycle)
-        and 0.1 <= eff_cycle <= 15.0
-        and math.isfinite(eff_jitter)
-        and 0.0 <= eff_jitter <= max_legal_jitter + 1e-6
-    )
-    if not polling_contract_ok:
-        reasons.append(f'invalid_polling_contract:cycle={eff_cycle}s,jitter={eff_jitter}s')
+        eff_jitter = (
+            float(allowed_jitter_sec)
+            if allowed_jitter_sec is not None
+            else (
+                float(p_contract['allowedJitterSec'])
+                if is_finite_number(p_contract.get('allowedJitterSec'))
+                else default_allowed_jitter_sec(eff_cycle)
+            )
+        )
+        max_legal_jitter = round(max(2.5, 0.75 * max(0.1, eff_cycle)), 3)
+        polling_contract_ok = (
+            p_contract_present
+            and math.isfinite(eff_cycle)
+            and 0.1 <= eff_cycle <= 15.0
+            and math.isfinite(eff_jitter)
+            and 0.0 <= eff_jitter <= max_legal_jitter + 1e-6
+        )
+        if not polling_contract_ok:
+            reasons.append(f'invalid_polling_contract:cycle={eff_cycle}s,jitter={eff_jitter}s')
     max_allowed_gap_sec = round(max(0.2, eff_cycle + eff_jitter), 6)
 
     # 3. Strict 1-to-1 Observe <-> Readback pairing & ordering
@@ -1028,23 +1337,82 @@ def _evaluate_raw_rows_with_fixed_rules(
             f'untrusted_clock_detected_in_raw_rows:observe={untrusted_clock_obs_calls},readback={untrusted_clock_rb_calls}'
         )
 
-    seq_aud = report_doc.get('sequenceContinuityAudit') if isinstance(report_doc.get('sequenceContinuityAudit'), dict) else {}
+    seq_aud = report_doc.get('sequenceContinuityAudit')
+    seq_aud_fields_ok = (
+        isinstance(seq_aud, dict)
+        and len(seq_aud) > 0
+        and is_strict_bool_true(seq_aud.get('contiguousVerified'))
+        and isinstance(seq_aud.get('continuityErrors'), list)
+        and len(seq_aud['continuityErrors']) == 0
+        and all(
+            is_strict_nonneg_int(seq_aud.get(sk))
+            for sk in (
+                'proxyInitialSeq',
+                'proxyFinalSeq',
+                'totalNewProxyRecordsVerified',
+                'measInitialSeq',
+                'measFinalSeq',
+                'totalNewMeasRecordsVerified',
+            )
+        )
+        and (running_p_cur is None or (
+            seq_aud.get('proxyFinalSeq') == running_p_cur
+            and seq_aud.get('totalNewProxyRecordsVerified') == recomputed_proxy_new_recs
+        ))
+        and (running_m_cur is None or (
+            seq_aud.get('measFinalSeq') == running_m_cur
+            and seq_aud.get('totalNewMeasRecordsVerified') == recomputed_meas_new_recs
+        ))
+    )
     seq_ok = bool(
         pairing_ok
         and len(seq_walk_errors) == 0
-        and seq_aud.get('contiguousVerified') is True
-        and len(seq_aud.get('continuityErrors') or []) == 0
+        and seq_aud_fields_ok
     )
     if not seq_ok:
-        reasons.append(f"ledger_four_point_or_hash_continuity_failed:{';'.join(seq_walk_errors[:4]) or 'audit_flag_false'}")
+        reasons.append(f"ledger_four_point_or_hash_continuity_failed:{';'.join(seq_walk_errors[:4]) or 'audit_missing_or_mismatch'}")
 
-    hdr_fault_cnt = int((report_doc.get('admissionAndFaultSeparationSummary') or {}).get('collectionFaultCount') or 0)
+    adm_sum = report_doc.get('admissionAndFaultSeparationSummary')
+    adm_summary_ok = (
+        isinstance(adm_sum, dict)
+        and len(adm_sum) > 0
+        and all(
+            is_strict_nonneg_int(adm_sum.get(ak))
+            for ak in (
+                'totalObserveSamples',
+                'totalReadbackSamples',
+                'totalCallsEvaluated',
+                'observeCollectionFaultCount',
+                'readbackCollectionFaultCount',
+                'collectionFaultCount',
+                'expectedRejectionCount',
+                'technicalGatesReadyAwaitingAuthCount',
+            )
+        )
+        and adm_sum.get('totalObserveSamples') == n_obs
+        and adm_sum.get('totalReadbackSamples') == n_rb_total
+        and adm_sum.get('totalCallsEvaluated') == len(all_rows)
+        and adm_sum.get('collectionFaultCount') == (int(adm_sum['observeCollectionFaultCount']) + int(adm_sum['readbackCollectionFaultCount']))
+        and (int(adm_sum['expectedRejectionCount']) + int(adm_sum['technicalGatesReadyAwaitingAuthCount']) + int(adm_sum['observeCollectionFaultCount'])) == n_obs
+        and isinstance(adm_sum.get('gatePassCounts'), dict)
+        and is_strict_nonneg_int(adm_sum['gatePassCounts'].get('onlineExperimentAuthorized'))
+        and int(adm_sum['gatePassCounts']['onlineExperimentAuthorized']) == 0
+    )
+    if not adm_summary_ok:
+        reasons.append('missing_empty_or_inconsistent_admissionAndFaultSeparationSummary')
+
+    hdr_fault_cnt = int(adm_sum['collectionFaultCount']) if adm_summary_ok else -1
     total_raw_fault_calls = fault_obs_calls + fault_rb_calls
-    faults_ok = (total_raw_fault_calls == 0 and hdr_fault_cnt == 0)
-    if not faults_ok:
+    faults_ok = (adm_summary_ok and total_raw_fault_calls == 0 and hdr_fault_cnt == 0)
+    if not faults_ok and adm_summary_ok:
         reasons.append(
             f'collection_faults_present:observeFaults={fault_obs_calls},readbackFaults={fault_rb_calls},headerFaults={hdr_fault_cnt}'
         )
+
+    chan_ok, chan_errs, chan_meta = validate_channel_security_and_cleanup_audit(report_doc)
+    if not chan_ok:
+        for ce in chan_errs:
+            reasons.append(f'channel_security_or_cleanup_audit_failed:{ce}')
 
     three_clock_diff = {
         'rawRowWallSpanSec': raw_wall_span_s,
@@ -1072,7 +1440,11 @@ def _evaluate_raw_rows_with_fixed_rules(
 
     return {
         'acceptancePassed': len(reasons) == 0,
+        'evidenceOrigin': chan_meta['evidenceOrigin'],
+        'isLiveHostEvidence': chan_meta['isLiveHostEvidence'],
         'thresholds': {
+            'targetDurationSec': FORMAL_TARGET_DURATION_SEC if enforce_untampered_doc_thresholds else float((report_doc.get('timeSpan') or {}).get('targetDurationSec') or min_duration_sec),
+            'targetPairs': FORMAL_TARGET_PAIRS if enforce_untampered_doc_thresholds else int((report_doc.get('pollingContract') or {}).get('targetPairs') or min_expected_iters),
             'minContinuousDurationSec': min_duration_sec,
             'cycleIntervalSec': eff_cycle,
             'allowedJitterSec': eff_jitter,
@@ -1096,6 +1468,7 @@ def _evaluate_raw_rows_with_fixed_rules(
             'dualHostFourPointCursorAndHashContinuityOk': seq_ok,
             'ledgerSequenceContinuityOk': seq_ok,
             'zeroCollectionFaultsAcrossObserveAndReadbackOk': faults_ok,
+            'channelSecurityAndCleanupVerifiedOk': chan_ok,
         },
         'recomputedThreeClockComparison': three_clock_diff,
         'observedExtrema': {
@@ -1131,10 +1504,12 @@ def evaluate_rehearsal_acceptance(
     cycle_interval_sec: float | None = None,
     allowed_jitter_sec: float | None = None,
 ) -> dict[str, Any]:
-    """FORMAL evening-peak continuous acceptance gate (`v4_rev4`).
-    Unconditionally pins `min_duration_sec = 900.0`, `require_evening_peak_120s = True`,
-    `200.0 ms` clock offset, `50.0 ms` session drift, and `750.0 ms` per-call budget.
-    NEVER inherits lowered thresholds from caller kwargs or from `report_doc['acceptanceEvaluation']`!"""
+    """FORMAL evening-peak continuous acceptance gate.
+    Unconditionally pins `target_duration_sec = 960.0`, `cycle_interval_sec = 4.0`, `allowed_jitter_sec <= 2.0`,
+    `target_pairs = 240`, `min_duration_sec = 900.0`, `require_evening_peak_120s = True`,
+    `200.0 ms` clock offset, `50.0 ms` session drift, `750.0 ms` per-call budget, and verified channel/cleanup audit.
+    NEVER inherits lowered thresholds or loosened polling intervals from caller kwargs or document fields!"""
+    _ = (cycle_interval_sec, allowed_jitter_sec)
     return _evaluate_raw_rows_with_fixed_rules(
         report_doc,
         min_duration_sec=FORMAL_MIN_CONTINUOUS_DURATION_SEC,
@@ -1142,8 +1517,8 @@ def evaluate_rehearsal_acceptance(
         max_clock_offset_ms=FORMAL_MAX_CLOCK_OFFSET_MS,
         max_session_drift_ms=FORMAL_MAX_SESSION_DRIFT_MS,
         max_call_elapsed_ms=FORMAL_MAX_CALL_ELAPSED_MS,
-        cycle_interval_sec=cycle_interval_sec,
-        allowed_jitter_sec=allowed_jitter_sec,
+        cycle_interval_sec=FORMAL_CYCLE_INTERVAL_SEC,
+        allowed_jitter_sec=FORMAL_MAX_ALLOWED_JITTER_SEC,
         enforce_untampered_doc_thresholds=True,
     )
 
@@ -1374,7 +1749,10 @@ def collect_rehearsal_session(
         obs_m_seq = obs.get('measLedgerSeq')
         obs_p_snap_ok = (is_strict_bool_true(obs.get('proxyLedgerSnapshotConsistent')) and is_strict_nonneg_int(obs_p_seq))
         obs_m_snap_ok = (is_strict_bool_true(obs.get('measLedgerSnapshotConsistent')) and is_strict_nonneg_int(obs_m_seq))
-        if (not obs_p_snap_ok or not obs_m_snap_ok) and outcome_cls != 'COLLECTION_FAULT':
+        obs_raw_ok_strict = is_strict_bool_true(obs.get('ok'))
+        obs_sw_strict = is_strict_bool_true(obs.get('sandwichConsistent'))
+        obs_tmr_bool_ok = is_strict_bool(obs.get('watchdogTimerStateKnown'))
+        if (not obs_p_snap_ok or not obs_m_snap_ok or not obs_raw_ok_strict or not obs_sw_strict or not obs_tmr_bool_ok) and outcome_cls != 'COLLECTION_FAULT':
             obs_outcome_counts[outcome_cls] -= 1
             all_outcome_counts[outcome_cls] -= 1
             outcome_cls = 'COLLECTION_FAULT'
@@ -1383,7 +1761,7 @@ def collect_rehearsal_session(
             all_outcome_counts[outcome_cls] += 1
             gates['isCollectionFault'] = True
             gates['outcomeClassification'] = 'COLLECTION_FAULT'
-            gates['collectionFaultReasons'] = list(gates['collectionFaultReasons']) + ['observe_snapshot_consistency_not_strict_true']
+            gates['collectionFaultReasons'] = list(gates['collectionFaultReasons']) + ['observe_required_strict_boolean_marker_failed']
 
         if iter_idx == 1:
             if obs_p_snap_ok:
@@ -1415,7 +1793,7 @@ def collect_rehearsal_session(
             'measServerCst': _fmt_cst(obs.get('measObservedAt')),
             'elapsedMs': round(obs_ms, 2),
             'over750Ms': obs_ms > 750.0,
-            'rawHostOk': bool(obs.get('ok')),
+            'rawHostOk': obs_raw_ok_strict,
             'sandwichConsistent': obs.get('sandwichConsistent'),
             'watchdogTimerStateKnown': obs.get('watchdogTimerStateKnown'),
             'sshLegMetrics': obs.get('sshLegMetrics'),
@@ -1577,7 +1955,12 @@ def collect_rehearsal_session(
         rb_fault_reasons = list(rb_gates['collectionFaultReasons'])
         if not cont_ok:
             rb_fault_reasons.append(f'ledger_four_point_continuity_fault:{cont_detail}')
-        rb_is_fault = bool(rb_gates['isCollectionFault'] or not cont_ok)
+        rb_raw_ok_strict = is_strict_bool_true(rb.get('ok'))
+        rb_sw_strict = is_strict_bool_true(rb.get('sandwichConsistent'))
+        rb_tmr_bool_ok = is_strict_bool(rb.get('watchdogTimerStateKnown'))
+        if not rb_raw_ok_strict or not rb_sw_strict or not rb_tmr_bool_ok:
+            rb_fault_reasons.append('readback_required_strict_boolean_marker_failed')
+        rb_is_fault = bool(rb_gates['isCollectionFault'] or not cont_ok or not rb_raw_ok_strict or not rb_sw_strict or not rb_tmr_bool_ok)
         rb_outcome_cls = 'COLLECTION_FAULT' if rb_is_fault else rb_gates['outcomeClassification']
         rb_raw_lbl = 'RAW_COLLECTION_FAULT_CANDIDATE' if rb_is_fault else rb_gates['rawOutcomeLabel']
 
@@ -1598,7 +1981,7 @@ def collect_rehearsal_session(
             'measServerCst': _fmt_cst(rb.get('measObservedAt')),
             'elapsedMs': round(rb_ms, 2),
             'over750Ms': rb_ms > 750.0,
-            'rawHostOk': bool(rb.get('ok')),
+            'rawHostOk': rb_raw_ok_strict,
             'sandwichConsistent': rb.get('sandwichConsistent'),
             'watchdogTimerStateKnown': rb.get('watchdogTimerStateKnown'),
             'watchdogActive': rb.get('watchdogActive'),
@@ -1691,6 +2074,8 @@ def collect_rehearsal_session(
         'onlineExperimentAuthorized': False,
         'timingSources': dict(TIMING_SOURCES_SPEC),
         'pollingContract': {
+            'targetDurationSec': round(target_dur, 3),
+            'targetPairs': int(round(target_dur / float(cycle_interval_sec))) if float(cycle_interval_sec) > 0.0 else 0,
             'cycleIntervalSec': round(float(cycle_interval_sec), 3),
             'allowedJitterSec': round(eff_jitter, 3),
             'maxAllowedAdjacentGapSec': round(float(cycle_interval_sec) + eff_jitter, 3),
@@ -1814,23 +2199,23 @@ def collect_rehearsal_session(
         'observeRows': observe_rows,
         'emptyReadbackRows': empty_readback_rows,
         'nonemptyReadbackRows': nonempty_readback_rows,
+        'channelSecurityAndCleanupAudit': build_synthetic_fixture_channel_audit(),
     }
 
-    # FORMAL acceptance is ALWAYS hard-fixed to >= 900.0 s + evening-peak 120 s!
-    out_doc['acceptanceEvaluation'] = evaluate_rehearsal_acceptance(
-        out_doc,
-        cycle_interval_sec=float(cycle_interval_sec),
-        allowed_jitter_sec=eff_jitter,
-    )
+    # FORMAL acceptance is ALWAYS hard-fixed to 960.0s plan / 4.0s interval / <=2.0s jitter / 240 target pairs / >=900.0s + evening-peak 120s!
+    out_doc['acceptanceEvaluation'] = evaluate_rehearsal_acceptance(out_doc)
 
-    # Separate, non-formal self-test evaluation ONLY when short self-test parameters are supplied
+    # Separate, non-formal self-test evaluation ONLY when short/non-formal simulation parameters are supplied
     eff_selftest_dur = selftest_min_duration_sec
     eff_selftest_peak = selftest_require_evening_peak_120s
     if eff_selftest_dur is None and (
         (min_acceptance_duration_sec is not None and float(min_acceptance_duration_sec) < FORMAL_MIN_CONTINUOUS_DURATION_SEC)
         or (require_evening_peak_120s is False)
+        or abs(target_dur - FORMAL_TARGET_DURATION_SEC) > 1e-6
+        or abs(float(cycle_interval_sec) - FORMAL_CYCLE_INTERVAL_SEC) > 1e-6
+        or eff_jitter > FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6
     ):
-        eff_selftest_dur = float(min_acceptance_duration_sec) if min_acceptance_duration_sec is not None else FORMAL_MIN_CONTINUOUS_DURATION_SEC
+        eff_selftest_dur = float(min_acceptance_duration_sec) if min_acceptance_duration_sec is not None else min(target_dur, FORMAL_MIN_CONTINUOUS_DURATION_SEC)
         eff_selftest_peak = bool(require_evening_peak_120s)
 
     if eff_selftest_dur is not None:
@@ -1842,6 +2227,55 @@ def collect_rehearsal_session(
             allowed_jitter_sec=eff_jitter,
         )
 
+    return out_doc
+
+
+def _is_loopback_proxy_ssh_target(proxy_target: str) -> bool:
+    host_part = (proxy_target or '').strip().rsplit('@', 1)[-1].strip().strip('[]')
+    if not host_part or host_part.lower() == 'localhost':
+        return True
+    try:
+        import ipaddress as _ipaddress
+        return _ipaddress.ip_address(host_part).is_loopback
+    except ValueError:
+        return False
+
+
+def attach_channel_security_and_cleanup_audit(
+    out_doc: dict[str, Any],
+    channel: 'ManagedReadOnlyHybridChannel',
+) -> dict[str, Any]:
+    """Attach the post-teardown `channelSecurityAndCleanupAudit` from a `ManagedReadOnlyHybridChannel`
+    and re-evaluate formal `acceptanceEvaluation` (and `selfTestOnlyEvaluation` if present) against it."""
+    if not channel.use_ssh_control_master:
+        ev_origin = 'custom_argv_non_ssh_simulation'
+        is_live = False
+    elif _is_loopback_proxy_ssh_target(channel.proxy_target):
+        ev_origin = 'loopback_openssh_control_master_selftest'
+        is_live = False
+    else:
+        ev_origin = 'live_host_openssh_control_master'
+        is_live = True
+
+    out_doc['channelSecurityAndCleanupAudit'] = {
+        'evidenceOrigin': ev_origin,
+        'isLiveHostEvidence': is_live,
+        'substitutesLiveHostAcceptance': is_live,
+        'securityVerification': copy.deepcopy(channel.security_audit),
+        'cleanupVerification': copy.deepcopy(channel.cleanup_audit),
+    }
+    prev_st = out_doc.get('selfTestOnlyEvaluation')
+    out_doc.pop('acceptanceEvaluation', None)
+    out_doc['acceptanceEvaluation'] = evaluate_rehearsal_acceptance(out_doc)
+    if isinstance(prev_st, dict):
+        p_con = out_doc.get('pollingContract') or {}
+        out_doc['selfTestOnlyEvaluation'] = evaluate_selftest_short_threshold(
+            out_doc,
+            selftest_min_duration_sec=float(prev_st.get('selfTestMinDurationSec', 1.0)),
+            selftest_require_evening_peak_120s=bool(prev_st.get('selfTestRequireEveningPeak120s', False)),
+            cycle_interval_sec=float(p_con.get('cycleIntervalSec', 4.0)),
+            allowed_jitter_sec=float(p_con.get('allowedJitterSec', 2.0)),
+        )
     return out_doc
 
 
@@ -2644,10 +3078,7 @@ Optional environment variables:
             ensure_transport_fn=channel.ensure_transport,
             selftest_min_duration_sec=ns.selftest_min_duration_sec,
         )
-    out_doc['channelSecurityAndCleanupAudit'] = {
-        'securityVerification': channel.security_audit,
-        'cleanupVerification': channel.cleanup_audit,
-    }
+    attach_channel_security_and_cleanup_audit(out_doc, channel)
     txt = json.dumps(out_doc, indent=2, ensure_ascii=False) + '\n'
     assert_desensitized_output(txt)
     ns.output_json.parent.mkdir(parents=True, exist_ok=True)

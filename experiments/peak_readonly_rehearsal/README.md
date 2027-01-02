@@ -31,13 +31,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B run_live_zero_download_rehearsal.py \
   --runtime-tmpfs-parent /dev/shm \
   --output-json /dev/shm/evening_peak_960s_rehearsal.json
 
-# 2. 独立单文件只读复算验收（仅当脱敏合规、延迟汇总精确一致，且 reportedAcceptancePassed 与 independentAcceptancePassed 均严格为布尔 true 时返回 0；两者同为 false、短自测、缺字段、篡改或不连续输入一律非零退出）
+# 2. 独立单文件只读复算验收（固定核验 960s 计划 / 4s 间隔 / <=2s 抖动 / 240 目标配对 / >=900s 连续跨度、逐行完整性、通道与零残留清理审计；仅当脱敏合规、延迟汇总精确一致，且 reportedAcceptancePassed 与 independentAcceptancePassed 均严格为布尔 true 时返回 0。实机阶段 B 验收加传 --require-live-host-evidence 拒绝任何合成夹具或回环自测输入）
 PYTHONDONTWRITEBYTECODE=1 python3 -B experiments/peak_readonly_rehearsal/verify_rehearsal_json.py \
-  --rehearsal-json /path/to/evening_peak_960s_rehearsal.json
+  --rehearsal-json /path/to/evening_peak_960s_rehearsal.json \
+  --require-live-host-evidence
 
-# 等价复算器入口（无需任何历史目录）：
+# 等价复算器入口（无需任何历史目录；离线合成回归测试省略 --require-live-host-evidence）：
 PYTHONDONTWRITEBYTECODE=1 python3 -B experiments/peak_readonly_rehearsal/recalculate_rehearsal_metrics.py \
-  --rehearsal-json /path/to/evening_peak_960s_rehearsal.json
+  --rehearsal-json /path/to/evening_peak_960s_rehearsal.json \
+  --require-live-host-evidence
 ```
 
 ## 干净检出单条验证命令

@@ -46,6 +46,11 @@ def main() -> int:
         default=None,
         help='Optional positional path to the zero-download rehearsal JSON file',
     )
+    ap.add_argument(
+        '--require-live-host-evidence',
+        action='store_true',
+        help='Require live_host_openssh_control_master channel evidence (rejects synthetic offline fixtures and loopback self-tests)',
+    )
     ns = ap.parse_args()
 
     if ns.rehearsal_json_opt is not None and ns.rehearsal_json_pos is not None:
@@ -56,7 +61,9 @@ def main() -> int:
         sys.stderr.write('error: --rehearsal-json <path> is required\n')
         return 2
 
-    res = recalc.verify_single_rehearsal_json_strict(target)
+    res = recalc.verify_single_rehearsal_json_strict(
+        target, require_live_host_evidence=bool(ns.require_live_host_evidence)
+    )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return int(res['exitCode'])
 

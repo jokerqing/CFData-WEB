@@ -1411,10 +1411,9 @@ def check_real_openssh_loopback_and_cleanup() -> tuple[dict[str, Any], dict[str,
                 assert normal_shm_dir is not None and not normal_shm_dir.exists()
 
                 assert reh_doc is not None
-                reh_doc['channelSecurityAndCleanupAudit'] = {
-                    'securityVerification': real_chan.security_audit,
-                    'cleanupVerification': real_chan.cleanup_audit,
-                }
+                live.attach_channel_security_and_cleanup_audit(reh_doc, real_chan)
+                assert reh_doc['channelSecurityAndCleanupAudit']['evidenceOrigin'] == 'loopback_openssh_control_master_selftest'
+                assert reh_doc['channelSecurityAndCleanupAudit']['isLiveHostEvidence'] is False
                 if reh_doc['selfTestOnlyEvaluation']['selfTestPassed'] is True:
                     break
                 st_rsns = ' '.join(str(x) for x in (reh_doc['selfTestOnlyEvaluation'].get('rejectionReasons') or []))
@@ -2259,21 +2258,37 @@ def check_mux_timeout_retryable_cleanup_and_pid_identity() -> dict[str, Any]:
 
 
 def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
-    """Commit 3 regressions:
+    """Commit 3 & CF-001 offline acceptance hardening regressions:
       1. Collector `--help` documents mandatory `CF_V4_PROXY_SSH_TARGET`, `CF_V4_PROXY_KNOWN_HOSTS_FILE`,
          `CF_V4_PROXY_SSH_KEY_FILE` and optional `CF_V4_PROXY_SSH_PORT` / `CF_V4_PROXY_EXPECTED_HOST_TOKEN`.
       2. Collector refuses missing env vars (`rc == 2`) and invalid `CF_V4_PROXY_SSH_PORT` (`rc == 2`).
       3. Both `recalculate_rehearsal_metrics.py --rehearsal-json <path>` and `verify_rehearsal_json.py --rehearsal-json <path>`
          execute from a blank working directory outside the repository (zero historical directory auto-discovery),
-         never mutate the input JSON file, exit `0` ONLY when `reportedAcceptancePassed is True` AND
-         `independentAcceptancePassed is True`, and exit non-zero on both-false short self-tests, missing markers,
-         tampered headers/thresholds, deleted readbacks, gaps, rollbacks, clock jumps, and OPSEC leaks.
+         never mutate the input JSON file, agree on exit code, exit `0` ONLY when `reportedAcceptancePassed is True` AND
+         `independentAcceptancePassed is True`, and enforce:
+         - Per-row strict boolean `rawHostOk`, `sandwichConsistent`, and `watchdogTimerStateKnown` across ALL 3 row classes
+           (`observeRows`, `emptyReadbackRows`, `nonemptyReadbackRows`), rejecting `False`, missing, `None`, `1`, `'true'`,
+           while preserving legitimate confirmed-watchdog-running preemption (`watchdogTimerStateKnown=False` with active timer/service).
+         - Fixed formal `960.0 s` target plan, `4.0 s` polling interval, `<= 2.0 s` jitter cap, `240` target pairs, `>= 900.0 s`
+           continuous spans, and non-empty `pollingContract`, `thresholds`, `sequenceContinuityAudit`, and
+           `admissionAndFaultSeparationSummary` (zero default fallbacks; `12 s / 80 pairs` general simulation runs separately
+           without formal pass and fails closed even if `acceptancePassed` is forged to `True`).
+         - Mandatory `channelSecurityAndCleanupAudit` existence, strict field types, zero socket/dir/key residue, and
+           explicit distinction between synthetic offline fixtures and live OpenSSH ControlMaster evidence (`--require-live-host-evidence`).
     """
     start_peak = datetime(2027, 1, 1, 20, 44, 10, tzinfo=CST).timestamp()
+    p_r881 = _make_valid_v3_record(
+        seq=881,
+        prev_hash='h_p880_genesis00',
+        host_scope='proxy',
+        category='watchdog-direct',
+        ts_base=start_peak + 9.0,
+    )
 
     def _build_synthetic_doc(
         *,
         dur_s: float = 960.0,
+        cycle_s: float = 4.0,
         min_dur_s: float = 900.0,
         inject: str = 'valid',
     ) -> dict[str, Any]:
@@ -2291,19 +2306,33 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
                 rnd[0] += 1
             sim_t[0] += 0.06
             b = make_two_origin_bundle('127.0.0.1:1443', '127.0.0.2:1443', now_wall=start_peak + sim_t[0], now_mono=5000.0 + sim_t[0])
-            if inject == 'rollback' and rnd[0] >= 3:
+            if inject == 'valid_nonempty':
+                if (rnd[0] == 3 and not is_obs) or rnd[0] >= 4:
+                    b['bodyDump']['proxyLedgerSeq'] = 881
+            elif inject == 'valid_wd_running' and rnd[0] == 5 and is_obs:
+                b['bodyDump']['watchdogActive'] = True
+                b['bodyDump']['watchdogTimerStateKnown'] = False
+                b['bodyDump'].pop('nextWatchdogTimerTs', None)
+                b['bodyDump'].pop('watchdogTimerPeriodSec', None)
+                p_tmrs = b['bodyDump']['proxySchedulePart']['proxyTimers']
+                p_tmrs['cf-haproxy-watchdog.timer']['subState'] = 'running'
+                p_tmrs['cf-haproxy-watchdog.service']['active'] = True
+                p_tmrs['cf-haproxy-watchdog.service']['activeState'] = 'active'
+                p_tmrs['cf-haproxy-watchdog.service']['subState'] = 'running'
+            elif inject == 'rollback' and rnd[0] >= 3:
                 b['bodyDump']['proxyLedgerSeq'] = 879
-            if inject == 'jump' and not is_obs and rnd[0] == 1:
+            elif inject == 'jump' and not is_obs and rnd[0] == 1:
                 b['proxyBracket']['clientSendMonoTs'] -= 0.080
             st, _ = evaluate_via_sandwich_and_merge(b, session_anchor=session_clock_anchor)
             if not is_obs:
-                st.update(ledgerReadbackOk=True, newProxyRecords=[], newMeasRecords=[])
+                new_p = [copy.deepcopy(p_r881)] if (inject == 'valid_nonempty' and rnd[0] == 3) else []
+                st.update(ledgerReadbackOk=True, newProxyRecords=new_p, newMeasRecords=[])
             return st
 
         return live.collect_rehearsal_session(
             mode_label=f'cli_verify_{inject}',
             duration_sec=dur_s,
-            cycle_interval_sec=4.0,
+            cycle_interval_sec=cycle_s,
             min_acceptance_duration_sec=min_dur_s,
             sample_fn=_smp,
             execution_client_description='lo-only synthetic fixture',
@@ -2313,11 +2342,21 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
             sleep_fn=_slp,
         )
 
-    valid_960_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='valid')
-    short_20_doc = _build_synthetic_doc(dur_s=21.0, min_dur_s=15.0, inject='valid')
-    gap_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='gap')
-    rollback_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='rollback')
-    jump_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='jump')
+    valid_960_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='valid')
+    valid_nonempty_960_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='valid_nonempty')
+    valid_wd_running_960_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='valid_wd_running')
+    twelve_sec_80_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=12.0, min_dur_s=900.0, inject='valid')
+    assert len(twelve_sec_80_doc['observeRows']) == 80
+    assert twelve_sec_80_doc['acceptanceEvaluation']['acceptancePassed'] is False
+    assert twelve_sec_80_doc['selfTestOnlyEvaluation']['selfTestPassed'] is True
+    assert len(valid_nonempty_960_doc['nonemptyReadbackRows']) == 1
+    assert valid_wd_running_960_doc['observeRows'][4]['watchdogTimerStateKnown'] is False
+    assert valid_wd_running_960_doc['observeRows'][4]['outcomeClassification'] == 'EXPECTED_REJECTION'
+
+    short_20_doc = _build_synthetic_doc(dur_s=21.0, cycle_s=4.0, min_dur_s=15.0, inject='valid')
+    gap_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='gap')
+    rollback_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='rollback')
+    jump_doc = _build_synthetic_doc(dur_s=960.0, cycle_s=4.0, min_dur_s=900.0, inject='jump')
 
     with tempfile.TemporaryDirectory(prefix='.rev-single-cli-') as td_s:
         td = Path(td_s)
@@ -2363,6 +2402,52 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
         tampered_short['acceptanceEvaluation']['acceptancePassed'] = True
         tampered_short['acceptanceEvaluation']['thresholds']['minContinuousDurationSec'] = 10.0
 
+        twelve_sec_forged = copy.deepcopy(twelve_sec_80_doc)
+        twelve_sec_forged['acceptanceEvaluation']['acceptancePassed'] = True
+
+        jitter_gt_2s_doc = copy.deepcopy(valid_960_doc)
+        jitter_gt_2s_doc['pollingContract']['allowedJitterSec'] = 2.5
+        jitter_gt_2s_doc['pollingContract']['maxAllowedAdjacentGapSec'] = 6.5
+
+        target_dur_910_doc = copy.deepcopy(valid_960_doc)
+        target_dur_910_doc['timeSpan']['targetDurationSec'] = 910.0
+
+        seq_empty_doc = copy.deepcopy(valid_960_doc)
+        seq_empty_doc['sequenceContinuityAudit'] = {}
+
+        adm_empty_doc = copy.deepcopy(valid_960_doc)
+        adm_empty_doc['admissionAndFaultSeparationSummary'] = {}
+
+        poll_empty_doc = copy.deepcopy(valid_960_doc)
+        poll_empty_doc['pollingContract'] = {}
+
+        absent_thr_doc = copy.deepcopy(valid_960_doc)
+        absent_thr_doc['acceptanceEvaluation'].pop('thresholds')
+
+        explicit_cleanup_fail_doc = copy.deepcopy(valid_960_doc)
+        explicit_cleanup_fail_doc['channelSecurityAndCleanupAudit'] = {
+            'cleanupVerification': {'ok': False, 'failureReasons': ['control_socket_still_exists']},
+        }
+
+        missing_chan_audit_doc = copy.deepcopy(valid_960_doc)
+        missing_chan_audit_doc.pop('channelSecurityAndCleanupAudit')
+
+        sock_residue_doc = copy.deepcopy(valid_960_doc)
+        sock_residue_doc['channelSecurityAndCleanupAudit']['cleanupVerification']['controlSocketRemoved'] = False
+
+        dir_residue_doc = copy.deepcopy(valid_960_doc)
+        dir_residue_doc['channelSecurityAndCleanupAudit']['cleanupVerification']['runtimeTmpfsDirRemoved'] = False
+
+        spoof_live_flag_doc = copy.deepcopy(valid_960_doc)
+        spoof_live_flag_doc['channelSecurityAndCleanupAudit']['isLiveHostEvidence'] = True
+
+        spoof_live_label_doc = copy.deepcopy(valid_960_doc)
+        spoof_live_label_doc['modeLabel'] = 'evening_peak_continuous_960s_rehearsal'
+        spoof_live_label_doc['executionClientAndSshMethod'] = 'dedicated-identity host-verified live collector'
+
+        wd_running_missing_key_doc = copy.deepcopy(valid_wd_running_960_doc)
+        wd_running_missing_key_doc['observeRows'][4].pop('watchdogTimerStateKnown')
+
         mismatch_false_rep = copy.deepcopy(valid_960_doc)
         mismatch_false_rep['acceptanceEvaluation']['acceptancePassed'] = False
 
@@ -2370,13 +2455,13 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
         int_one_rep['acceptanceEvaluation']['acceptancePassed'] = 1
 
         missing_marker_doc = copy.deepcopy(valid_960_doc)
-        missing_marker_doc['observeRows'][7]['ledgerCursors'].pop('proxySnapshotConsistent')
+        missing_marker_doc['emptyReadbackRows'][0]['ledgerCursors'].pop('proxySnapshotConsistent')
 
         deleted_rb_doc = copy.deepcopy(valid_960_doc)
         deleted_rb_doc['emptyReadbackRows'] = []
 
         bad_latency_doc = copy.deepcopy(valid_960_doc)
-        bad_latency_doc['latencyAndTimeoutByPhaseMs']['observe']['p95Ms'] = 999.99
+        bad_latency_doc['latencyAndTimeoutByPhaseMs']['observe']['p95InclusiveLinearMs'] = 999.99
 
         opsec_leak_doc = copy.deepcopy(valid_960_doc)
         opsec_leak_doc['executionClient'] = 'leak ' + '.'.join(('10', '255', '255', '1')) + ' test'
@@ -2386,8 +2471,25 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
 
         cases: list[tuple[str, dict[str, Any], bool]] = [
             ('valid_960s_240pairs_both_true', valid_960_doc, True),
+            ('valid_960s_240pairs_with_nonempty_readback', valid_nonempty_960_doc, True),
+            ('valid_960s_confirmed_watchdog_running_preemption', valid_wd_running_960_doc, True),
             ('short_20s_both_false_must_reject', short_20_doc, False),
             ('tampered_short_claiming_true', tampered_short, False),
+            ('twelve_sec_80_pairs_unforged', twelve_sec_80_doc, False),
+            ('twelve_sec_80_pairs_forged_true', twelve_sec_forged, False),
+            ('jitter_gt_2s_contract_violation', jitter_gt_2s_doc, False),
+            ('target_duration_not_960s', target_dur_910_doc, False),
+            ('sequenceContinuityAudit_empty', seq_empty_doc, False),
+            ('admissionAndFaultSeparationSummary_empty', adm_empty_doc, False),
+            ('pollingContract_empty', poll_empty_doc, False),
+            ('absent_thresholds', absent_thr_doc, False),
+            ('explicit_cleanup_failure', explicit_cleanup_fail_doc, False),
+            ('missing_channelSecurityAndCleanupAudit', missing_chan_audit_doc, False),
+            ('control_socket_residue_despite_ok_true', sock_residue_doc, False),
+            ('runtime_tmpfs_dir_residue', dir_residue_doc, False),
+            ('synthetic_fixture_spoofing_live_flag', spoof_live_flag_doc, False),
+            ('live_label_using_synthetic_channel_audit', spoof_live_label_doc, False),
+            ('wd_running_but_watchdogTimerStateKnown_removed', wd_running_missing_key_doc, False),
             ('valid_960s_reported_false_mismatch', mismatch_false_rep, False),
             ('valid_960s_reported_int_1_nonbool', int_one_rep, False),
             ('missing_snapshot_marker_in_row', missing_marker_doc, False),
@@ -2400,6 +2502,31 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
             ('missing_required_top_level_key', missing_top_key_doc, False),
         ]
 
+        # Also append ALL 18 `(observeRows, emptyReadbackRows, nonemptyReadbackRows) x (sandwichConsistent, rawHostOk, watchdogTimerStateKnown) x (false, remove)`
+        # plus non-boolean wrong-type (`int 1`, `str 'true'`) mutations across all 3 row classes!
+        for row_cls in ('observeRows', 'emptyReadbackRows', 'nonemptyReadbackRows'):
+            src_doc = valid_nonempty_960_doc if row_cls == 'nonemptyReadbackRows' else valid_960_doc
+            for f_key in ('sandwichConsistent', 'rawHostOk', 'watchdogTimerStateKnown'):
+                for op in ('false', 'remove', 'int_one', 'str_true'):
+                    m_doc = copy.deepcopy(src_doc)
+                    t_row = m_doc[row_cls][0]
+                    assert t_row[f_key] is True
+                    if op == 'remove':
+                        t_row.pop(f_key)
+                    elif op == 'false':
+                        t_row[f_key] = False
+                    elif op == 'int_one':
+                        t_row[f_key] = 1
+                    elif op == 'str_true':
+                        t_row[f_key] = 'true'
+                    cases.append((f'{row_cls}_{f_key}_{op}', m_doc, False))
+
+        envelope_only_reject_cases = {
+            'valid_960s_reported_false_mismatch',
+            'valid_960s_reported_int_1_nonbool',
+            'tampered_latency_summary_header',
+            'opsec_private_lan_ip_leak',
+        }
         case_verdicts: dict[str, dict[str, Any]] = {}
         for c_name, c_doc, expect_pass in cases:
             jf = td / f'{c_name}.json'
@@ -2408,7 +2535,7 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
             sha_before = hashlib.sha256(raw_bytes).hexdigest()
 
             rcs: list[int] = []
-            for script_name in ('recalculate_rehearsal_metrics.py', 'verify_rehearsal_json.py'):
+            for script_name in ('verify_rehearsal_json.py', 'recalculate_rehearsal_metrics.py'):
                 proc_v = subprocess.run(
                     [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(jf)],
                     cwd=str(blank_cwd),
@@ -2419,23 +2546,108 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
                 )
                 rcs.append(proc_v.returncode)
                 parsed_v = json.loads(proc_v.stdout)
+                assert proc_v.returncode == parsed_v['exitCode'], (c_name, script_name, proc_v.returncode, parsed_v)
                 if expect_pass:
                     assert proc_v.returncode == 0, (c_name, script_name, proc_v.returncode, parsed_v)
                     assert parsed_v['strictSingleFileAcceptancePassed'] is True
                     assert parsed_v['reportedAcceptancePassed'] is True and parsed_v['independentAcceptancePassed'] is True
+                    assert parsed_v['evidenceOrigin'] == 'synthetic_offline_fixture' and parsed_v['isLiveHostEvidence'] is False
                 else:
                     assert proc_v.returncode != 0, (c_name, script_name, parsed_v)
                     assert parsed_v['strictSingleFileAcceptancePassed'] is False
+                    assert isinstance(parsed_v.get('rejectionReasons'), list) and len(parsed_v['rejectionReasons']) >= 1, (c_name, parsed_v)
+                    if c_name in envelope_only_reject_cases:
+                        assert live.evaluate_rehearsal_acceptance(c_doc)['acceptancePassed'] is True, (c_name, 'envelope_only_raw_should_be_valid')
+                        assert parsed_v.get('independentAcceptancePassed') is True, (c_name, parsed_v)
+                    else:
+                        assert live.evaluate_rehearsal_acceptance(c_doc)['acceptancePassed'] is False, (c_name, 'evaluate_rehearsal_acceptance')
+                        if 'independentAcceptancePassed' in parsed_v:
+                            assert parsed_v['independentAcceptancePassed'] is False, (c_name, parsed_v)
 
+            assert rcs[0] == rcs[1], f'Two single-file CLIs disagreed on {c_name}: {rcs}'
             # Confirm strictly read-only (input JSON unmodified byte-for-byte)
             assert hashlib.sha256(jf.read_bytes()).hexdigest() == sha_before
             case_verdicts[c_name] = {'exitCodes': rcs, 'expectedPass': expect_pass}
+
+        # 3) Verify `--require-live-host-evidence` rejects valid synthetic fixtures while accepting complete live-SSH structure
+        synth_jf = td / 'valid_960s_240pairs_both_true.json'
+        for script_name in ('verify_rehearsal_json.py', 'recalculate_rehearsal_metrics.py'):
+            p_req_live = subprocess.run(
+                [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(synth_jf), '--require-live-host-evidence'],
+                cwd=str(blank_cwd),
+                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert p_req_live.returncode == 1
+            doc_rl = json.loads(p_req_live.stdout)
+            assert doc_rl['strictSingleFileAcceptancePassed'] is False
+            assert any('live_host_evidence_required_rejected_origin' in r for r in doc_rl['rejectionReasons']), doc_rl
+
+        live_struct_doc = copy.deepcopy(valid_960_doc)
+        live_struct_doc['modeLabel'] = 'evening_peak_continuous_960s_rehearsal'
+        live_struct_doc['executionClientAndSshMethod'] = (
+            'Measurement host local read-only collector + dedicated-identity host-verified ControlMaster channel'
+        )
+        for r_all in live_struct_doc['observeRows'] + live_struct_doc['emptyReadbackRows'] + live_struct_doc['nonemptyReadbackRows']:
+            r_all['sshLegMetrics'] = {'proxyLegOk': True, 'measLegOk': True, 'endToEndDualSshMs': r_all['elapsedMs']}
+        live_struct_doc['channelSecurityAndCleanupAudit'] = {
+            'evidenceOrigin': 'live_host_openssh_control_master',
+            'isLiveHostEvidence': True,
+            'substitutesLiveHostAcceptance': True,
+            'securityVerification': {
+                'channelMode': 'real_openssh_control_master',
+                'strictHostKeyChecking': 'yes',
+                'privateKeyCopied': False,
+                'defaultIdentityFallbackDisabled': True,
+                'tmpfsRuntimeVerification': {'mountPoint': '/dev/shm', 'fsType': 'tmpfs', 'mode': '0700', 'uid': 1000},
+                'sshCredentialAndHostKeyVerification': {'keyMode': '0400', 'knownHostsVerified': True},
+            },
+            'cleanupVerification': {
+                'ok': True,
+                'cleanupState': 'verified_complete',
+                'verifiedComplete': True,
+                'cleanupAttempts': 1,
+                'channelMode': 'real_openssh_control_master',
+                'cleanedUp': True,
+                'muxExitInvoked': True,
+                'muxExitTimedOut': False,
+                'muxExitReturnCode': 0,
+                'muxMasterPidRecorded': 42424,
+                'muxMasterIdentityVerified': True,
+                'muxMasterPidTerminated': True,
+                'controlSocketRemoved': True,
+                'runtimeTmpfsDirRemoved': True,
+                'zeroKeyFilesEverCreatedInTmpfs': True,
+                'failureReasons': [],
+                'diagnostics': [],
+            },
+        }
+        live_jf = td / 'live_struct_schema_check.json'
+        live_jf.write_text(json.dumps(live_struct_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        for script_name in ('verify_rehearsal_json.py', 'recalculate_rehearsal_metrics.py'):
+            p_live_ok = subprocess.run(
+                [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(live_jf), '--require-live-host-evidence'],
+                cwd=str(blank_cwd),
+                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert p_live_ok.returncode == 0, p_live_ok.stdout
+            doc_lo = json.loads(p_live_ok.stdout)
+            assert doc_lo['strictSingleFileAcceptancePassed'] is True and doc_lo['liveStageBApprovalEligible'] is True
 
     return {
         'allPassed': True,
         'collectorHelpDocumentsAllEnvVars': True,
         'invalidPortFailsClosedRc2': True,
         'casesVerifiedCount': len(case_verdicts),
+        'allThreeRowClassesAndWrongTypesCovered': True,
+        'confirmedWatchdogRunningPreemptionPreserved': True,
+        'twelveSec80PairsRejectedBothUnforgedAndForged': True,
+        'channelCleanupAuditAndSyntheticVsLiveSeparationVerified': True,
         'valid960sExitCodes': case_verdicts['valid_960s_240pairs_both_true']['exitCodes'],
         'bothFalseShortSelfTestExitCodes': case_verdicts['short_20s_both_false_must_reject']['exitCodes'],
     }
