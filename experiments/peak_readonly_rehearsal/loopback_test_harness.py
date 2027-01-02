@@ -62,18 +62,21 @@ def assert_loopback_only_namespace() -> dict[str, Any]:
 
 
 def stage_executable_xray_binary(work_dir: Path) -> Path:
-    """Stage read-only `Xray 26.3.27` ELF binary into `/tmp` work_dir (`0o755`) strictly inside `unshare -Urn`."""
+    """Stage external read-only `Xray` ELF binary into `/tmp` work_dir (`0o755`) strictly inside `unshare -Urn`."""
     assert_loopback_only_namespace()
-    candidates = []
-    env_bin = os.environ.get('CFDATA_XRAY_BIN', '').strip()
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.append(REV3_DIR / 'vendor_readonly_bin' / 'xray')
+    candidates: list[Path] = []
+    for env_key in ('CF_REHEARSAL_XRAY_BIN', 'CFDATA_XRAY_BIN'):
+        env_bin = os.environ.get(env_key, '').strip()
+        if env_bin:
+            candidates.append(Path(env_bin))
+    which_xray = shutil.which('xray')
+    if which_xray:
+        candidates.append(Path(which_xray))
 
     dst = work_dir / 'xray'
     src = next((c for c in candidates if c.is_file()), None)
     if src is None:
-        raise RuntimeError('Missing staged vendor_readonly_bin/xray in rev3 directory')
+        raise RuntimeError('Missing Xray binary (set CF_REHEARSAL_XRAY_BIN or place xray on PATH)')
     shutil.copy2(src, dst)
     dst.chmod(0o755)
     ver_p = subprocess.run([str(dst), 'version'], capture_output=True, text=True, timeout=5.0, check=True)
@@ -611,7 +614,7 @@ def start_legacy_fixture_proxy_proc(cfg_path: Path, audit_path: Path, ready_path
     proc = subprocess.Popen(
         [
             sys.executable, '-B',
-            str(REV3_DIR / 'loopback_single_vnext_proxy.py'),
+            str(PKG_DIR / 'loopback_single_vnext_proxy.py'),
             '--config', str(cfg_path),
             '--audit-log', str(audit_path),
             '--ready-file', str(ready_path),
@@ -1789,7 +1792,7 @@ def _run_p1_separate_worker_e2e_suite_once() -> dict[str, Any]:
                     assert runner.last_run_path_confirmation['realXrayVerified'] is True
                 except AssertionError as exc:
                     worker_attempt_disclosures[-1]['outcome'] = f'assertion_failed:{str(exc)[:240]}'
-                    fail_dump = PKG_DIR / 'v4_rev5_p1_last_assertion_failure_frozen_dump.json'
+                    fail_dump = Path(tempfile.gettempdir()) / 'cf_rehearsal_p1_last_assertion_failure_frozen_dump.json'
                     fail_dump.write_text(json.dumps(worker_attempt_disclosures, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
                     raise
 
