@@ -2162,6 +2162,189 @@ def check_mux_timeout_retryable_cleanup_and_pid_identity() -> dict[str, Any]:
     }
 
 
+def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
+    """Commit 3 regressions:
+      1. Collector `--help` documents mandatory `CF_V4_PROXY_SSH_TARGET`, `CF_V4_PROXY_KNOWN_HOSTS_FILE`,
+         `CF_V4_PROXY_SSH_KEY_FILE` and optional `CF_V4_PROXY_SSH_PORT` / `CF_V4_PROXY_EXPECTED_HOST_TOKEN`.
+      2. Collector refuses missing env vars (`rc == 2`) and invalid `CF_V4_PROXY_SSH_PORT` (`rc == 2`).
+      3. Both `recalculate_rehearsal_metrics.py --rehearsal-json <path>` and `verify_rehearsal_json.py --rehearsal-json <path>`
+         execute from a blank working directory outside the repository (zero historical directory auto-discovery),
+         never mutate the input JSON file, exit `0` ONLY when `reportedAcceptancePassed is True` AND
+         `independentAcceptancePassed is True`, and exit non-zero on both-false short self-tests, missing markers,
+         tampered headers/thresholds, deleted readbacks, gaps, rollbacks, clock jumps, and OPSEC leaks.
+    """
+    start_peak = datetime(2027, 1, 1, 20, 44, 10, tzinfo=CST).timestamp()
+
+    def _build_synthetic_doc(
+        *,
+        dur_s: float = 960.0,
+        min_dur_s: float = 900.0,
+        inject: str = 'valid',
+    ) -> dict[str, Any]:
+        sim_t = [0.0]
+        rnd = [0]
+
+        def _slp(dt: float) -> None:
+            sim_t[0] += dt
+            if inject == 'gap' and sim_t[0] < 5.0:
+                sim_t[0] = 900.0
+
+        def _smp(since_proxy_seq=None, since_meas_seq=None, session_clock_anchor=None) -> dict[str, Any]:
+            is_obs = (since_proxy_seq is None)
+            if is_obs:
+                rnd[0] += 1
+            sim_t[0] += 0.06
+            b = make_two_origin_bundle('127.0.0.1:1443', '127.0.0.2:1443', now_wall=start_peak + sim_t[0], now_mono=5000.0 + sim_t[0])
+            if inject == 'rollback' and rnd[0] >= 3:
+                b['bodyDump']['proxyLedgerSeq'] = 879
+            if inject == 'jump' and not is_obs and rnd[0] == 1:
+                b['proxyBracket']['clientSendMonoTs'] -= 0.080
+            st, _ = evaluate_via_sandwich_and_merge(b, session_anchor=session_clock_anchor)
+            if not is_obs:
+                st.update(ledgerReadbackOk=True, newProxyRecords=[], newMeasRecords=[])
+            return st
+
+        return live.collect_rehearsal_session(
+            mode_label=f'cli_verify_{inject}',
+            duration_sec=dur_s,
+            cycle_interval_sec=4.0,
+            min_acceptance_duration_sec=min_dur_s,
+            sample_fn=_smp,
+            execution_client_description='lo-only synthetic fixture',
+            clock_fn=lambda: start_peak + sim_t[0],
+            mono_fn=lambda: 5000.0 + sim_t[0],
+            mono_raw_fn=lambda: 5000.0 + sim_t[0],
+            sleep_fn=_slp,
+        )
+
+    valid_960_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='valid')
+    short_20_doc = _build_synthetic_doc(dur_s=21.0, min_dur_s=15.0, inject='valid')
+    gap_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='gap')
+    rollback_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='rollback')
+    jump_doc = _build_synthetic_doc(dur_s=960.0, min_dur_s=900.0, inject='jump')
+
+    with tempfile.TemporaryDirectory(prefix='.rev-single-cli-') as td_s:
+        td = Path(td_s)
+        blank_cwd = td / 'blank_outside_cwd'
+        blank_cwd.mkdir(mode=0o700)
+
+        # 1) Verify collector `--help` documents all required and optional env vars, and rejects bad port
+        p_help = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'run_live_zero_download_rehearsal.py'), '--help'],
+            cwd=str(blank_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_help.returncode == 0
+        for env_tok in (
+            'CF_V4_PROXY_SSH_TARGET',
+            'CF_V4_PROXY_KNOWN_HOSTS_FILE',
+            'CF_V4_PROXY_SSH_KEY_FILE',
+            'CF_V4_PROXY_SSH_PORT',
+            'CF_V4_PROXY_EXPECTED_HOST_TOKEN',
+        ):
+            assert env_tok in p_help.stdout, f'Missing {env_tok} in collector --help'
+
+        p_bad_port = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'run_live_zero_download_rehearsal.py'), '--output-json', str(td / 'never.json')],
+            cwd=str(blank_cwd),
+            env={
+                'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                'CF_V4_PROXY_SSH_TARGET': 'ro@127.0.0.1',
+                'CF_V4_PROXY_KNOWN_HOSTS_FILE': str(td / 'kh'),
+                'CF_V4_PROXY_SSH_KEY_FILE': str(td / 'key'),
+                'CF_V4_PROXY_SSH_PORT': 'invalid_port',
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p_bad_port.returncode == 2 and 'CF_V4_PROXY_SSH_PORT' in p_bad_port.stderr
+
+        # 2) Build test case matrix for both `--rehearsal-json` CLIs
+        tampered_short = copy.deepcopy(short_20_doc)
+        tampered_short['acceptanceEvaluation']['acceptancePassed'] = True
+        tampered_short['acceptanceEvaluation']['thresholds']['minContinuousDurationSec'] = 10.0
+
+        mismatch_false_rep = copy.deepcopy(valid_960_doc)
+        mismatch_false_rep['acceptanceEvaluation']['acceptancePassed'] = False
+
+        int_one_rep = copy.deepcopy(valid_960_doc)
+        int_one_rep['acceptanceEvaluation']['acceptancePassed'] = 1
+
+        missing_marker_doc = copy.deepcopy(valid_960_doc)
+        missing_marker_doc['observeRows'][7]['ledgerCursors'].pop('proxySnapshotConsistent')
+
+        deleted_rb_doc = copy.deepcopy(valid_960_doc)
+        deleted_rb_doc['emptyReadbackRows'] = []
+
+        bad_latency_doc = copy.deepcopy(valid_960_doc)
+        bad_latency_doc['latencyAndTimeoutByPhaseMs']['observe']['p95Ms'] = 999.99
+
+        opsec_leak_doc = copy.deepcopy(valid_960_doc)
+        opsec_leak_doc['executionClient'] = 'leak ' + '.'.join(('10', '255', '255', '1')) + ' test'
+
+        missing_top_key_doc = copy.deepcopy(valid_960_doc)
+        missing_top_key_doc.pop('sequenceContinuityAudit')
+
+        cases: list[tuple[str, dict[str, Any], bool]] = [
+            ('valid_960s_240pairs_both_true', valid_960_doc, True),
+            ('short_20s_both_false_must_reject', short_20_doc, False),
+            ('tampered_short_claiming_true', tampered_short, False),
+            ('valid_960s_reported_false_mismatch', mismatch_false_rep, False),
+            ('valid_960s_reported_int_1_nonbool', int_one_rep, False),
+            ('missing_snapshot_marker_in_row', missing_marker_doc, False),
+            ('deleted_all_readback_rows', deleted_rb_doc, False),
+            ('discontinuous_900s_polling_gap', gap_doc, False),
+            ('cursor_880_to_879_rollback', rollback_doc, False),
+            ('readback_80ms_clock_jump', jump_doc, False),
+            ('tampered_latency_summary_header', bad_latency_doc, False),
+            ('opsec_private_lan_ip_leak', opsec_leak_doc, False),
+            ('missing_required_top_level_key', missing_top_key_doc, False),
+        ]
+
+        case_verdicts: dict[str, dict[str, Any]] = {}
+        for c_name, c_doc, expect_pass in cases:
+            jf = td / f'{c_name}.json'
+            raw_bytes = (json.dumps(c_doc, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+            jf.write_bytes(raw_bytes)
+            sha_before = hashlib.sha256(raw_bytes).hexdigest()
+
+            rcs: list[int] = []
+            for script_name in ('recalculate_rehearsal_metrics.py', 'verify_rehearsal_json.py'):
+                proc_v = subprocess.run(
+                    [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(jf)],
+                    cwd=str(blank_cwd),
+                    env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rcs.append(proc_v.returncode)
+                parsed_v = json.loads(proc_v.stdout)
+                if expect_pass:
+                    assert proc_v.returncode == 0, (c_name, script_name, proc_v.returncode, parsed_v)
+                    assert parsed_v['strictSingleFileAcceptancePassed'] is True
+                    assert parsed_v['reportedAcceptancePassed'] is True and parsed_v['independentAcceptancePassed'] is True
+                else:
+                    assert proc_v.returncode != 0, (c_name, script_name, parsed_v)
+                    assert parsed_v['strictSingleFileAcceptancePassed'] is False
+
+            # Confirm strictly read-only (input JSON unmodified byte-for-byte)
+            assert hashlib.sha256(jf.read_bytes()).hexdigest() == sha_before
+            case_verdicts[c_name] = {'exitCodes': rcs, 'expectedPass': expect_pass}
+
+    return {
+        'allPassed': True,
+        'collectorHelpDocumentsAllEnvVars': True,
+        'invalidPortFailsClosedRc2': True,
+        'casesVerifiedCount': len(case_verdicts),
+        'valid960sExitCodes': case_verdicts['valid_960s_240pairs_both_true']['exitCodes'],
+        'bothFalseShortSelfTestExitCodes': case_verdicts['short_20s_both_false_must_reject']['exitCodes'],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='Unified clean-checkout offline verification runner')
     ap.add_argument('--suite', choices=('all', 'regular', 'netns-loopback'), default='all')
@@ -2190,6 +2373,7 @@ def main() -> int:
         sim_matrix = check_simulated_collector_matrix()
         blank_bundle = check_minimal_bundle_blank_dir_rehearsal()
         mux_cleanup = check_mux_timeout_retryable_cleanup_and_pid_identity()
+        single_cli = check_single_file_rehearsal_cli_and_env_contract()
         opsec_bundle = recalc.verify_directory_opsec_and_bundle(ROOT)
         assert opsec_bundle['ok'] is True, opsec_bundle
         regular_res = {
@@ -2201,6 +2385,7 @@ def main() -> int:
             'minimalBundleBlankDirPassed': blank_bundle['allPassed'],
             'zeroBytecodeFilesWritten': blank_bundle['zeroBytecodeFilesWritten'],
             'muxTimeoutRetryableCleanupAndPidIdentity': mux_cleanup,
+            'singleFileRehearsalCliAndEnvContract': single_cli,
             'opsecAndPinnedCoordinatorAudit': opsec_bundle,
         }
 

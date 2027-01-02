@@ -506,10 +506,16 @@ def generate_independent_rehearsal_acceptance(doc: dict[str, Any]) -> dict[str, 
         and seq_ok
         and faults_ok
     )
+    raw_rep_passed = rep_acc.get('acceptancePassed')
+    rep_is_strict_bool = (type(raw_rep_passed) is bool)
+    rep_passed_strict = is_strict_bool_true(raw_rep_passed)
+    verdict_matches = bool(rep_is_strict_bool and (indep_passed == raw_rep_passed))
     return {
         'independentAcceptancePassed': indep_passed,
-        'reportedAcceptancePassed': bool(rep_acc.get('acceptancePassed')),
-        'independentMatchesReportedVerdict': indep_passed == bool(rep_acc.get('acceptancePassed')),
+        'reportedAcceptancePassed': raw_rep_passed if rep_is_strict_bool else None,
+        'reportedAcceptanceIsStrictBool': rep_is_strict_bool,
+        'independentMatchesReportedVerdict': verdict_matches,
+        'strictBothTrueAcceptancePassed': bool(rep_passed_strict and indep_passed and verdict_matches),
         'formalThresholdsPinned': {
             'minContinuousDurationSec': FORMAL_MIN_DURATION_SEC,
             'requireEveningPeak19To23Cst120sWatchdog': FORMAL_REQUIRE_EVENING_PEAK_120S,
@@ -540,29 +546,152 @@ def generate_independent_rehearsal_acceptance(doc: dict[str, Any]) -> dict[str, 
     }
 
 
-def verify_rehearsal_json_file(doc_path: Path) -> dict[str, Any]:
-    doc = json.loads(doc_path.read_text(encoding='utf-8'))
-    obs_rows = doc['observeRows']
-    emp_rows = doc['emptyReadbackRows']
-    non_rows = doc['nonemptyReadbackRows']
+def verify_single_rehearsal_json_strict(doc_path: Path) -> dict[str, Any]:
+    """Standalone read-only single-file acceptance audit for a zero-download rehearsal JSON.
+    Does NOT discover or read any historical directories or manifests, never mutates `doc_path`,
+    and passes ONLY when OPSEC is clean, latency summaries match raw rows, and BOTH
+    `reportedAcceptancePassed` and `independentAcceptancePassed` are strictly boolean `True`."""
+    rejection_reasons: list[str] = []
+    if not doc_path.is_file() or os.path.islink(str(doc_path)):
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'rejectionReasons': ['rehearsal_json_missing_or_symlink'],
+        }
 
-    rec_obs = recompute_latency(obs_rows)
-    rec_emp = recompute_latency(emp_rows)
-    rec_non = recompute_latency(non_rows)
-    rep = doc['latencyAndTimeoutByPhaseMs']
-    assert rec_obs == rep['observe'], f'observe latency mismatch in {doc_path.name}: {rec_obs} != {rep["observe"]}'
-    assert rec_emp == rep['emptyReadback'], f'emptyReadback latency mismatch in {doc_path.name}'
-    assert rec_non == rep['nonemptyContiguousReadback'], f'nonempty latency mismatch in {doc_path.name}'
+    try:
+        assert_opsec_clean(doc_path, allow_rfc5737_test_nets=False)
+        opsec_ok = True
+    except AssertionError as exc:
+        opsec_ok = False
+        rejection_reasons.append(f'opsec_violation:{exc}')
 
-    verdict = generate_independent_rehearsal_acceptance(doc)
-    assert verdict['independentMatchesReportedVerdict'], (
-        f'Independent vs reported acceptance mismatch in {doc_path.name}: {verdict}'
+    try:
+        doc = json.loads(doc_path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'opsecClean': opsec_ok,
+            'rejectionReasons': rejection_reasons + [f'invalid_json:{type(exc).__name__}'],
+        }
+
+    if not isinstance(doc, dict):
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'opsecClean': opsec_ok,
+            'rejectionReasons': rejection_reasons + ['top_level_json_not_object'],
+        }
+
+    req_top_keys = (
+        'observeRows',
+        'emptyReadbackRows',
+        'nonemptyReadbackRows',
+        'latencyAndTimeoutByPhaseMs',
+        'acceptanceEvaluation',
+        'sessionClockAnchor',
+        'sequenceContinuityAudit',
+        'admissionAndFaultSeparationSummary',
+    )
+    missing_top = [k for k in req_top_keys if k not in doc]
+    if missing_top:
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'opsecClean': opsec_ok,
+            'rejectionReasons': rejection_reasons + [f"missing_required_top_level_keys:{','.join(missing_top)}"],
+        }
+
+    obs_rows = doc.get('observeRows')
+    emp_rows = doc.get('emptyReadbackRows')
+    non_rows = doc.get('nonemptyReadbackRows')
+    rep_lat = doc.get('latencyAndTimeoutByPhaseMs')
+    if (
+        not isinstance(obs_rows, list)
+        or not isinstance(emp_rows, list)
+        or not isinstance(non_rows, list)
+        or not isinstance(rep_lat, dict)
+    ):
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'opsecClean': opsec_ok,
+            'rejectionReasons': rejection_reasons + ['invalid_rows_or_latency_summary_types'],
+        }
+
+    try:
+        rec_obs = recompute_latency(obs_rows)
+        rec_emp = recompute_latency(emp_rows)
+        rec_non = recompute_latency(non_rows)
+        latency_exact = (
+            rec_obs == rep_lat.get('observe')
+            and rec_emp == rep_lat.get('emptyReadback')
+            and rec_non == rep_lat.get('nonemptyContiguousReadback')
+        )
+    except Exception as exc:
+        latency_exact = False
+        rejection_reasons.append(f'latency_recompute_error:{type(exc).__name__}')
+
+    if not latency_exact:
+        rejection_reasons.append('latency_summary_mismatch_against_raw_rows')
+
+    try:
+        verdict = generate_independent_rehearsal_acceptance(doc)
+    except Exception as exc:
+        return {
+            'strictSingleFileAcceptancePassed': False,
+            'exitCode': 2,
+            'file': doc_path.name,
+            'opsecClean': opsec_ok,
+            'latencyExactMatch': latency_exact,
+            'rejectionReasons': rejection_reasons + [f'independent_recalculation_exception:{type(exc).__name__}'],
+        }
+
+    if not verdict['reportedAcceptanceIsStrictBool']:
+        rejection_reasons.append('reported_acceptancePassed_missing_or_not_strict_bool')
+    if not verdict['independentMatchesReportedVerdict']:
+        rejection_reasons.append(
+            f"reported_vs_independent_mismatch:reported={verdict['reportedAcceptancePassed']!r},independent={verdict['independentAcceptancePassed']!r}"
+        )
+    if verdict['reportedAcceptancePassed'] is False and verdict['independentAcceptancePassed'] is False:
+        rejection_reasons.append('both_reported_and_independent_acceptance_false_rejected')
+    elif verdict['reportedAcceptancePassed'] is not True:
+        rejection_reasons.append('reported_acceptance_not_true')
+    elif verdict['independentAcceptancePassed'] is not True:
+        failed_checks = [k for k, v in verdict['independentChecks'].items() if v is not True]
+        rejection_reasons.append(f"independent_acceptance_failed:{','.join(failed_checks)}")
+
+    passed = bool(
+        opsec_ok
+        and latency_exact
+        and verdict['strictBothTrueAcceptancePassed'] is True
+        and len(rejection_reasons) == 0
     )
     return {
+        'strictSingleFileAcceptancePassed': passed,
+        'exitCode': 0 if passed else 1,
         'file': doc_path.name,
-        'latencyExactMatch': True,
+        'opsecClean': opsec_ok,
+        'latencyExactMatch': latency_exact,
         **verdict,
+        'rejectionReasons': rejection_reasons,
     }
+
+
+def verify_rehearsal_json_file(doc_path: Path) -> dict[str, Any]:
+    res = verify_single_rehearsal_json_strict(doc_path)
+    assert res['opsecClean'] is True, f"OPSEC check failed in {doc_path.name}: {res['rejectionReasons']}"
+    assert res['latencyExactMatch'] is True, f"Latency mismatch in {doc_path.name}: {res['rejectionReasons']}"
+    assert res['independentMatchesReportedVerdict'] is True, (
+        f"Independent vs reported acceptance mismatch in {doc_path.name}: {res}"
+    )
+    return res
 
 
 def assert_opsec_clean(p: Path, *, allow_rfc5737_test_nets: bool = False) -> None:
@@ -656,13 +785,20 @@ def verify_optional_private_manifest(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description='Independent recalculation & hard >=900s evening-peak acceptance evaluator (rev5 baseline)')
+    ap = argparse.ArgumentParser(description='Independent recalculation & strict >=900s evening-peak single-file acceptance verifier')
+    ap.add_argument('--rehearsal-json', type=Path, default=None,
+                    help='Standalone read-only single-file acceptance mode: verify one rehearsal JSON and exit 0 ONLY if both reportedAcceptancePassed and independentAcceptancePassed are strictly boolean true (no historical dirs used)')
     ap.add_argument('--pkg-dir', type=Path, default=Path(__file__).resolve().parent)
     ap.add_argument('--private-manifest-json', type=Path, default=None,
                     help='Optional private historical SHA-256 manifest file (strictly opt-in; never auto-discovers private scratch dirs)')
     ap.add_argument('--history-dir', type=Path, action='append', default=[],
                     help='Explicit historical directory for --private-manifest-json verification')
     ns = ap.parse_args()
+
+    if ns.rehearsal_json is not None:
+        single_res = verify_single_rehearsal_json_strict(ns.rehearsal_json)
+        print(json.dumps(single_res, indent=2, ensure_ascii=False))
+        return int(single_res['exitCode'])
 
     pkg_dir = ns.pkg_dir.resolve()
     bundle_audit = verify_directory_opsec_and_bundle(pkg_dir)

@@ -2555,7 +2555,22 @@ class ManagedReadOnlyHybridChannel:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description='Read-only zero-download continuous rehearsal & formal >=900s verifier (v4_rev5)')
+    env_epilog = """Required environment variables (placeholders only; never falls back to default ~/.ssh keys or SSH agent):
+  CF_V4_PROXY_SSH_TARGET="<dedicated-ro-user>@<Host-Proxy-LAN-IP>"
+  CF_V4_PROXY_KNOWN_HOSTS_FILE="/etc/cf-v4-rehearsal/proxy_known_hosts"
+  CF_V4_PROXY_SSH_KEY_FILE="/etc/cf-v4-rehearsal/id_proxy_ro"
+
+Optional environment variables:
+  CF_V4_PROXY_SSH_PORT="<tcp-port>"                     # Optional SSH TCP port (1..65535; invalid value fails closed)
+  CF_V4_PROXY_EXPECTED_HOST_TOKEN="<host-or-[host]:p>"  # Optional explicit host token required in proxy_known_hosts
+  CF_V4_PROD_LIBEXEC_DIR="/usr/local/libexec"           # Read-only directory holding cf_busy.py & cf_controlled_probe.py
+  CF_V4_DISABLE_SCRATCH_FALLBACK="1"                    # Forbid repository fallback when staged on execution host
+"""
+    ap = argparse.ArgumentParser(
+        description='Read-only zero-download continuous rehearsal & formal >=900s verifier',
+        epilog=env_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument('--verify-bundle-only', action='store_true',
                     help='Verify minimal execution bundle, pinned reuse_experiment_coordinator.py SHA-256, search paths, and bytecode prohibition, then exit 0')
     ap.add_argument('--mode-label', type=str, default='evening_peak_continuous_900s_rehearsal',
@@ -2589,7 +2604,15 @@ def main() -> int:
     proxy_kh_raw = os.environ.get('CF_V4_PROXY_KNOWN_HOSTS_FILE', '').strip()
     proxy_key_raw = os.environ.get('CF_V4_PROXY_SSH_KEY_FILE', '').strip()
     proxy_port_raw = os.environ.get('CF_V4_PROXY_SSH_PORT', '').strip()
-    proxy_port = int(proxy_port_raw) if proxy_port_raw.isdigit() else None
+    expected_host_tok = os.environ.get('CF_V4_PROXY_EXPECTED_HOST_TOKEN', '').strip() or None
+
+    proxy_port: int | None = None
+    if proxy_port_raw:
+        if not proxy_port_raw.isdigit() or not (1 <= int(proxy_port_raw) <= 65535):
+            sys.stderr.write('error: CF_V4_PROXY_SSH_PORT must be an integer TCP port in 1..65535\n')
+            return 2
+        proxy_port = int(proxy_port_raw)
+
     if not (proxy_target and proxy_kh_raw and proxy_key_raw):
         sys.stderr.write(
             'error: CF_V4_PROXY_SSH_TARGET, pinned CF_V4_PROXY_KNOWN_HOSTS_FILE, and dedicated CF_V4_PROXY_SSH_KEY_FILE '
@@ -2603,6 +2626,7 @@ def main() -> int:
         proxy_known_hosts_file=Path(proxy_kh_raw),
         proxy_key_file=Path(proxy_key_raw),
         proxy_port=proxy_port,
+        expected_proxy_host_token=expected_host_tok,
         proxy_env=dict(os.environ, LC_ALL='C', PYTHONDONTWRITEBYTECODE='1'),
         meas_env=dict(os.environ, LC_ALL='C', PYTHONDONTWRITEBYTECODE='1'),
     ) as channel:
