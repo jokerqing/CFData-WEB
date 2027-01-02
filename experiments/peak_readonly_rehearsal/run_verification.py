@@ -1571,6 +1571,101 @@ def check_real_openssh_loopback_and_cleanup() -> tuple[dict[str, Any], dict[str,
             assert not hung_sock.exists() and not hung_shm.exists()
             assert not live.ManagedReadOnlyHybridChannel._is_pid_alive(hung_mux_pid)
 
+            # ---------------- 4c) Real OpenSSH ControlMaster + Trusted Sanitized Route Emitter (Zero Direct 0600/admin.sock Access!) ----------------
+            with tempfile.TemporaryDirectory(prefix='.rev-ro-view-') as ro_td_s:
+                ro_td = Path(ro_td_s)
+                ro_state = ro_td / 'proxy_state_unpriv_view'
+                ro_state.mkdir(mode=0o755)
+                # Copy ONLY the 0644 world-readable files into the responder's view (`status.json`, `watchdog.json`,
+                # `refresh-status.json`, `haproxy.cfg`, and `admin.sock` are completely ABSENT / inaccessible!)
+                for fn644 in ('download-ledger.jsonl', 'download-ledger-meta.json', 'watchdog-active.json', 'proc_net_dev'):
+                    src644 = ssh_h.proxy_state / fn644
+                    if src644.is_file():
+                        shutil.copy2(src644, ro_state / fn644)
+                        os.chmod(str(ro_state / fn644), 0o644)
+
+                trusted_sock_p = ro_td / 'route-snapshot.sock'
+                emitter_srv = rev5.TrustedSanitizedRouteSocketServer(
+                    listen_sock=trusted_sock_p,
+                    state_dir=ssh_h.proxy_state,
+                    cfg_path=ssh_h.haproxy_cfg_path,
+                    admin_sock=ssh_h.admin_sock_path,
+                    sock_mode=0o660,
+                )
+                emitter_srv.start()
+                try:
+                    # First verify direct responder WITHOUT trusted_route_sock fails closed on missing/inaccessible 0600 files!
+                    direct_fail_script = ro_td / 'responder_direct_fail.py'
+                    direct_fail_src = rev5.build_constrained_proxy_forced_command_script(
+                        state_dir=str(ro_state),
+                        cfg_path=str(ro_td / 'inaccessible_haproxy.cfg'),
+                        admin_sock=str(ro_td / 'inaccessible_admin.sock'),
+                        probe_script=str(ssh_h.mock_bin / 'cf_controlled_probe.py'),
+                        trusted_route_sock=None,
+                    ).replace(
+                        "def _forced_proxy_entry() -> int:\n",
+                        f"def _forced_proxy_entry() -> int:\n    os.environ['PATH'] = {str(ssh_h.mock_bin)!r} + ':' + os.environ.get('PATH', '')\n",
+                        1,
+                    )
+                    direct_fail_script.write_text(direct_fail_src, encoding='utf-8')
+                    direct_fail_script.chmod(0o500)
+                    p_df = subprocess.run(
+                        [sys.executable, '-B', str(direct_fail_script)],
+                        env=dict(client_env, SSH_ORIGINAL_COMMAND='observe'),
+                        capture_output=True, text=True, check=False,
+                    )
+                    df_doc = json.loads(p_df.stdout)
+                    assert df_doc['ok'] is False and df_doc['collectionFault'] is True, df_doc
+
+                    # Now switch `sshd`'s forced-command responder to `trusted_route_sock` mode (zero admin.sock / 0600 access!)
+                    ro_resp_dir = ro_td / 'ro_libexec'
+                    ro_resp_dir.mkdir(mode=0o700)
+                    ro_resp_path = ro_resp_dir / 'cf-v4-proxy-readonly-dump'
+                    ro_resp_src = rev5.build_constrained_proxy_forced_command_script(
+                        state_dir=str(ro_state),
+                        cfg_path=str(ro_td / 'never_opened_haproxy.cfg'),
+                        admin_sock=str(ro_td / 'never_opened_admin.sock'),
+                        probe_script=str(ssh_h.mock_bin / 'cf_controlled_probe.py'),
+                        trusted_route_sock=str(trusted_sock_p),
+                    ).replace(
+                        "def _forced_proxy_entry() -> int:\n",
+                        f"def _forced_proxy_entry() -> int:\n    os.environ['PATH'] = {str(ssh_h.mock_bin)!r} + ':' + os.environ.get('PATH', '')\n",
+                        1,
+                    )
+                    ro_resp_path.write_text(ro_resp_src, encoding='utf-8')
+                    ro_resp_path.chmod(0o500)
+                    os.chmod(str(ro_resp_dir), 0o500)
+                    auth_keys.write_text(
+                        f'from="127.0.0.1",command="{ro_resp_path}",restrict {cli_pub_line}\n',
+                        encoding='utf-8',
+                    )
+                    auth_keys.chmod(0o600)
+
+                    with live.ManagedReadOnlyHybridChannel(
+                        runtime_tmpfs_parent=Path('/dev/shm'),
+                        proxy_target=proxy_target,
+                        proxy_port=sshd_port,
+                        proxy_known_hosts_file=kh_correct,
+                        proxy_key_file=dedicated_cli_key,
+                        expected_proxy_host_token=expected_host_tok,
+                        meas_local_kwargs=ssh_h.meas_kwargs(),
+                        meas_env=ssh_h.ssh_env(),
+                        proxy_env=client_env,
+                        use_ssh_control_master=True,
+                    ) as ts_chan:
+                        ts_chan.ensure_transport()
+                        anc_ts = {'anchorWallTs': time.time(), 'anchorMonoTs': time.monotonic()}
+                        ts_obs = ts_chan.sample(since_proxy_seq=None, since_meas_seq=None, session_clock_anchor=anc_ts)
+                        assert ts_obs['ok'] is True and ts_obs['collectionFault'] is False, ts_obs
+                        assert ts_obs['proxyLedgerSnapshotConsistent'] is True and ts_obs['measLedgerSnapshotConsistent'] is True
+                        assert ts_obs['currentGeneration'] == rev5.anon_generation(harness.SYNTH_GEN_INT)
+                        assert ts_obs['upPrimaries'] == ['cf01', 'cf02'] and ts_obs['activeBackupKnown'] is True
+                        assert isinstance((ts_obs.get('dynamicScheduleEvidence') or {}).get('proxyRefreshStatus'), dict)
+                        assert emitter_srv.requests_served >= 2  # pre_snap + post_snap!
+                    os.chmod(str(ro_resp_dir), 0o700)
+                finally:
+                    emitter_srv.stop()
+
             # ---------------- 5) Legacy Lightweight Unit Checks Explicitly Labeled by Actual Scope ----------------
             fake_banner_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             fake_banner_srv.bind(('127.0.0.1', 0))
@@ -1643,6 +1738,7 @@ def check_real_openssh_loopback_and_cleanup() -> tuple[dict[str, Any], dict[str,
                     'sigtermLiveMuxMasterPidTerminated': True,
                     'sigtermTmpfsAndSocketRemoved': True,
                     'hungControlMasterRealExitTimeoutRecovered': True,
+                    'trustedSanitizedRouteEmitterOverRealSshVerified': True,
                 },
                 'legacySyntheticUnitChecksScopeAnnotations': {
                     'bannerOnlyDisconnectUnitCheck': {
@@ -2345,6 +2441,280 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
     }
 
 
+def check_dedicated_account_permission_matrix_and_trusted_emitter() -> dict[str, Any]:
+    """Commit 4 verification:
+      1. Completeness of `PROXY_AND_MEAS_FIELD_PERMISSION_MATRIX` and `PERMISSION_MATRIX_AND_STAGE_A_PLAN.md`.
+      2. `audit_dedicated_readonly_permission_invariants` accepts the Stage A least-privilege layout and
+         explicitly rejects: (a) dedicated account in `haproxy`/`root`/`sudo`/`adm` group, (b) `admin.sock`
+         world/dedicated-group exposure, (c) relaxed `0600` on `status.json`/`watchdog.json`/`refresh-status.json`,
+         and (d) relaxed `0640` on `haproxy.cfg`.
+      3. Real OS kernel `PermissionError` (`Errno 13 EACCES`) simulation (when unprivileged `uid != 0`) +
+         inaccessible-path simulation: direct responder fails closed (`ok=False, collectionFault=True`), while
+         the constrained responder reading ONLY `/run/cf-haproxy-readonly/route-snapshot.sock` + `0644` files
+         returns complete, sandwich-verified, OPSEC-clean state with zero `admin.sock` or `0600` access.
+      4. Missing-field, stale-timestamp, pre/post generation-drift, and raw-IP-leak fail-closed rejections on
+         the trusted sanitized route snapshot consumer.
+    """
+    assert (ROOT / 'PERMISSION_MATRIX_AND_STAGE_A_PLAN.md').is_file()
+    matrix = rev5.PROXY_AND_MEAS_FIELD_PERMISSION_MATRIX
+    assert len(matrix) >= 13
+    hosts_covered = {row['host'] for row in matrix}
+    assert hosts_covered == {'proxy', 'measurement'}
+    restricted_rows = [row for row in matrix if row['directUnprivilegedReadable'] is False]
+    direct_rows = [row for row in matrix if row['directUnprivilegedReadable'] is True]
+    assert len(restricted_rows) == 7 and len(direct_rows) >= 6
+
+    # 1) Permission invariant auditor positive & 4 forbidden-shortcut negative checks
+    # GIDs: root=0, adm=4, sudo=27, haproxy=115, cf-v4-ro=994
+    valid_modes = {
+        'admin.sock': (0, 115, 0o660),
+        'status.json': (0, 0, 0o600),
+        'watchdog.json': (0, 0, 0o600),
+        'refresh-status.json': (0, 0, 0o600),
+        'haproxy.cfg': (0, 0, 0o640),
+        'route-snapshot.sock': (0, 994, 0o660),
+        'download-ledger.jsonl': (0, 0, 0o644),
+        'download-ledger-meta.json': (0, 0, 0o644),
+        'watchdog-active.json': (0, 0, 0o644),
+    }
+    ok_inv = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=994,
+        dedicated_gids=[994],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=valid_modes,
+    )
+    assert ok_inv['ok'] is True, ok_inv
+
+    # Shortcut 1 (FORBIDDEN): adding dedicated account to `haproxy` group (115)
+    bad_grp = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=994,
+        dedicated_gids=[994, 115],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=valid_modes,
+    )
+    assert bad_grp['ok'] is False and any('forbidden_management_group' in v for v in bad_grp['violations']), bad_grp
+
+    # Shortcut 2 (FORBIDDEN): opening `admin.sock` to `0666` or `cf-v4-ro` group (`994`)
+    bad_asock = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=994,
+        dedicated_gids=[994],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=dict(valid_modes, **{'admin.sock': (0, 994, 0o660)}),
+    )
+    assert bad_asock['ok'] is False and any('admin_sock_accessible' in v for v in bad_asock['violations']), bad_asock
+
+    # Shortcut 3 (FORBIDDEN): relaxing `status.json` from `0600` to `0640` or `0644`
+    bad_st644 = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=994,
+        dedicated_gids=[994],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=dict(valid_modes, **{'status.json': (0, 0, 0o644)}),
+    )
+    assert bad_st644['ok'] is False and any('protected_file_permissions_relaxed:status.json' in v for v in bad_st644['violations'])
+
+    # Shortcut 4 (FORBIDDEN): relaxing `haproxy.cfg` to `0644` or running as `uid=0` (`root`)
+    bad_cfg = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=994,
+        dedicated_gids=[994],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=dict(valid_modes, **{'haproxy.cfg': (0, 0, 0o644)}),
+    )
+    assert bad_cfg['ok'] is False and any('haproxy_cfg_permissions_relaxed' in v for v in bad_cfg['violations'])
+
+    bad_root_uid = rev5.audit_dedicated_readonly_permission_invariants(
+        dedicated_uid=0,
+        dedicated_gids=[0],
+        dedicated_ro_gid=994,
+        forbidden_management_gids=[0, 4, 27, 115],
+        file_owner_group_modes=valid_modes,
+    )
+    assert bad_root_uid['ok'] is False and 'dedicated_account_must_not_be_root_uid_0' in bad_root_uid['violations']
+
+    # 2) End-to-end simulation with trusted root view vs unprivileged responder view (real EACCES when uid != 0!)
+    with tempfile.TemporaryDirectory(prefix='.rev-perm-sim-') as td_s:
+        td = Path(td_s)
+        ssh_h = harness.LoopbackDualSshHarness(td, '203.0.113.11:443', '203.0.113.22:443')
+        ssh_h.start()
+        try:
+            unpriv_state = td / 'unpriv_proxy_state'
+            unpriv_state.mkdir(mode=0o755)
+            for fn644 in ('download-ledger.jsonl', 'download-ledger-meta.json', 'watchdog-active.json', 'proc_net_dev'):
+                src_f = ssh_h.proxy_state / fn644
+                if src_f.is_file():
+                    shutil.copy2(src_f, unpriv_state / fn644)
+                    os.chmod(str(unpriv_state / fn644), 0o644)
+
+            # Place `0000` unreadable files in `unpriv_state` so non-root processes hit genuine kernel `PermissionError` (`Errno 13`)!
+            unpriv_cfg = td / 'unpriv_haproxy.cfg'
+            unpriv_asock_dir = td / 'unpriv_haproxy_run'
+            unpriv_asock_dir.mkdir(mode=0o700)
+            unpriv_asock = unpriv_asock_dir / 'admin.sock'
+            unpriv_asock.write_text('', encoding='utf-8')
+            for fn600 in ('status.json', 'watchdog.json', 'refresh-status.json'):
+                p600 = unpriv_state / fn600
+                p600.write_text('{"secret":true}', encoding='utf-8')
+                os.chmod(str(p600), 0o000)
+            unpriv_cfg.write_text('secret cfg', encoding='utf-8')
+            os.chmod(str(unpriv_cfg), 0o000)
+            os.chmod(str(unpriv_asock), 0o000)
+            os.chmod(str(unpriv_asock_dir), 0o000)
+
+            try:
+                # 2a. Legacy direct responder MUST fail closed (`ok=False, collectionFault=True`)!
+                direct_resp = td / 'direct_responder.py'
+                direct_code = rev5.build_constrained_proxy_forced_command_script(
+                    state_dir=str(unpriv_state),
+                    cfg_path=str(unpriv_cfg),
+                    admin_sock=str(unpriv_asock),
+                    probe_script=str(ssh_h.mock_bin / 'cf_controlled_probe.py'),
+                    trusted_route_sock=None,
+                ).replace(
+                    "def _forced_proxy_entry() -> int:\n",
+                    f"def _forced_proxy_entry() -> int:\n    os.environ['PATH'] = {str(ssh_h.mock_bin)!r} + ':' + os.environ.get('PATH', '')\n",
+                    1,
+                )
+                direct_resp.write_text(direct_code, encoding='utf-8')
+                direct_resp.chmod(0o500)
+                p_dir_fail = subprocess.run(
+                    [sys.executable, '-B', str(direct_resp)],
+                    env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'SSH_ORIGINAL_COMMAND': 'observe', 'PYTHONDONTWRITEBYTECODE': '1'},
+                    capture_output=True, text=True, check=False,
+                )
+                assert p_dir_fail.returncode == 0
+                dir_fail_doc = json.loads(p_dir_fail.stdout)
+                assert dir_fail_doc['ok'] is False and dir_fail_doc['collectionFault'] is True, dir_fail_doc
+                if os.geteuid() != 0:
+                    assert 'PermissionError' in str(dir_fail_doc.get('error')), dir_fail_doc
+
+                # 2b. Trusted emitter reading `ssh_h.proxy_state` (with `203.0.113.*` raw endpoints!) emits ZERO raw IPs
+                # and allows the unprivileged responder (`unpriv_state` with `0000` files!) to succeed 100%!
+                route_sock = td / 'route-snapshot.sock'
+                mutator_mode = ['clean']
+                call_counter = [0]
+
+                def _mutator(snap_d: dict[str, Any]) -> dict[str, Any]:
+                    call_counter[0] += 1
+                    m = mutator_mode[0]
+                    if m == 'clean':
+                        return snap_d
+                    if m.startswith('del:'):
+                        fk = m.split(':', 1)[1]
+                        snap_d.pop(fk, None)
+                        return snap_d
+                    if m == 'stale':
+                        snap_d['emittedAtWallTs'] = float(snap_d['emittedAtWallTs']) - 15.0
+                        return snap_d
+                    if m == 'drift_post' and (call_counter[0] % 2 == 0):
+                        snap_d['currentGeneration'] = 'G-deadbeef'
+                        return snap_d
+                    if m == 'raw_ip_leak':
+                        snap_d['sanitizedSlotTable'][0]['anonEndpoint'] = '203.0.113.11:443'
+                        return snap_d
+                    return snap_d
+
+                emitter = rev5.TrustedSanitizedRouteSocketServer(
+                    listen_sock=route_sock,
+                    state_dir=ssh_h.proxy_state,
+                    cfg_path=ssh_h.haproxy_cfg_path,
+                    admin_sock=ssh_h.admin_sock_path,
+                    sock_mode=0o660,
+                    snapshot_mutator_fn=_mutator,
+                )
+                emitter.start()
+                try:
+                    ro_resp = td / 'ro_trusted_responder.py'
+                    ro_code = rev5.build_constrained_proxy_forced_command_script(
+                        state_dir=str(unpriv_state),
+                        cfg_path=str(unpriv_cfg),
+                        admin_sock=str(unpriv_asock),
+                        probe_script=str(ssh_h.mock_bin / 'cf_controlled_probe.py'),
+                        trusted_route_sock=str(route_sock),
+                    ).replace(
+                        "def _forced_proxy_entry() -> int:\n",
+                        f"def _forced_proxy_entry() -> int:\n    os.environ['PATH'] = {str(ssh_h.mock_bin)!r} + ':' + os.environ.get('PATH', '')\n",
+                        1,
+                    )
+                    ro_resp.write_text(ro_code, encoding='utf-8')
+                    ro_resp.chmod(0o500)
+
+                    anc = {'anchorWallTs': time.time(), 'anchorMonoTs': time.monotonic()}
+                    merged_ok = rev5.execute_hybrid_local_meas_constrained_proxy_sample(
+                        proxy_channel_argv=[sys.executable, '-B', str(ro_resp)],
+                        proxy_env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                        meas_local_kwargs=ssh_h.meas_kwargs(),
+                        meas_env=ssh_h.ssh_env(),
+                        session_clock_anchor=anc,
+                    )
+                    assert merged_ok['ok'] is True and merged_ok['collectionFault'] is False, merged_ok
+                    assert merged_ok['proxyLedgerSnapshotConsistent'] is True and merged_ok['measLedgerSnapshotConsistent'] is True
+                    assert merged_ok['currentGeneration'] == rev5.anon_generation(harness.SYNTH_GEN_INT)
+                    assert merged_ok['upPrimaries'] == ['cf01', 'cf02']
+                    assert merged_ok['activeBackup'] is None and merged_ok['activeBackupKnown'] is True
+                    assert isinstance((merged_ok.get('dynamicScheduleEvidence') or {}).get('proxyRefreshStatus'), dict)
+                    assert '203.0.113.' not in json.dumps(merged_ok), 'Trusted emitter must never leak raw endpoint IPs!'
+                    gates_ok = rev5.evaluate_three_gate_admission(
+                        merged_ok,
+                        arrival_wall_ts=time.time(),
+                        v3_coordinator_mod=live.v3_rec,
+                        cf_controlled_probe_mod=live.cf_controlled_probe,
+                    )
+                    assert gates_ok['gate1_fieldCompleteness']['passed'] is True and gates_ok['isCollectionFault'] is False
+
+                    # 2c. Every missing field, stale snapshot, mid-read drift, and raw-IP leak MUST fail closed!
+                    for bad_m in (
+                        'del:currentGeneration',
+                        'del:upPrimaries',
+                        'del:activeBackup',
+                        'del:activeBackupKnown',
+                        'del:sanitizedSlotTable',
+                        'del:refreshStatus',
+                        'stale',
+                        'drift_post',
+                        'raw_ip_leak',
+                    ):
+                        mutator_mode[0] = bad_m
+                        call_counter[0] = 0
+                        m_bad = rev5.execute_hybrid_local_meas_constrained_proxy_sample(
+                            proxy_channel_argv=[sys.executable, '-B', str(ro_resp)],
+                            proxy_env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                            meas_local_kwargs=ssh_h.meas_kwargs(),
+                            meas_env=ssh_h.ssh_env(),
+                            session_clock_anchor={'anchorWallTs': time.time(), 'anchorMonoTs': time.monotonic()},
+                        )
+                        g_bad = rev5.evaluate_three_gate_admission(
+                            m_bad,
+                            arrival_wall_ts=time.time(),
+                            v3_coordinator_mod=live.v3_rec,
+                            cf_controlled_probe_mod=live.cf_controlled_probe,
+                        )
+                        assert m_bad['collectionFault'] is True and g_bad['isCollectionFault'] is True, (bad_m, m_bad, g_bad)
+                        assert g_bad['gate1_fieldCompleteness']['passed'] is False, (bad_m, g_bad)
+                finally:
+                    emitter.stop()
+            finally:
+                os.chmod(str(unpriv_asock_dir), 0o700)
+                os.chmod(str(unpriv_asock), 0o600)
+                os.chmod(str(unpriv_cfg), 0o600)
+                for fn600 in ('status.json', 'watchdog.json', 'refresh-status.json'):
+                    os.chmod(str(unpriv_state / fn600), 0o600)
+        finally:
+            ssh_h.stop()
+
+    return {
+        'allPassed': True,
+        'fieldPermissionMatrixEntries': len(matrix),
+        'forbiddenShortcutsAllRejected': True,
+        'directUnprivilegedReadFailsClosedOnKernelEacces': (os.geteuid() != 0),
+        'trustedSanitizedEmitterZeroAdminSockZero0600RelaxVerified': True,
+        'missingFieldStaleDriftAndRawIpAllRejected': True,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='Unified clean-checkout offline verification runner')
     ap.add_argument('--suite', choices=('all', 'regular', 'netns-loopback'), default='all')
@@ -2374,6 +2744,7 @@ def main() -> int:
         blank_bundle = check_minimal_bundle_blank_dir_rehearsal()
         mux_cleanup = check_mux_timeout_retryable_cleanup_and_pid_identity()
         single_cli = check_single_file_rehearsal_cli_and_env_contract()
+        perm_matrix = check_dedicated_account_permission_matrix_and_trusted_emitter()
         opsec_bundle = recalc.verify_directory_opsec_and_bundle(ROOT)
         assert opsec_bundle['ok'] is True, opsec_bundle
         regular_res = {
@@ -2386,6 +2757,7 @@ def main() -> int:
             'zeroBytecodeFilesWritten': blank_bundle['zeroBytecodeFilesWritten'],
             'muxTimeoutRetryableCleanupAndPidIdentity': mux_cleanup,
             'singleFileRehearsalCliAndEnvContract': single_cli,
+            'dedicatedAccountPermissionMatrixAndTrustedEmitter': perm_matrix,
             'opsecAndPinnedCoordinatorAudit': opsec_bundle,
         }
 

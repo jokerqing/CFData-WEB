@@ -5060,6 +5060,570 @@ make_v4_rev2_experiment_runner = make_v4_rev3_experiment_runner
 make_v4_rev1_experiment_runner = make_v4_rev3_experiment_runner
 
 
+
+# ============================================================================
+# 6b. Per-Field Permission Matrix, Trusted-Side Sanitized Route Emitter & Consumer
+# ============================================================================
+
+TRUSTED_SANITIZED_ROUTE_SCHEMA = 'cf_v4_trusted_sanitized_proxy_route_v1'
+_TRUSTED_EMITTER_IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+
+PROXY_AND_MEAS_FIELD_PERMISSION_MATRIX: tuple[dict[str, Any], ...] = (
+    # --- Host-Proxy-CT: root-restricted upstream sources (exported ONLY via sanitized trusted emitter) ---
+    {
+        'host': 'proxy',
+        'field': 'currentGeneration',
+        'type': 'str (G-<8hex>)',
+        'rawUpstreamSource': '/var/lib/cf-haproxy/status.json + /var/lib/cf-haproxy/watchdog.json',
+        'productionOwnerAndMode': 'root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter -> /run/cf-haproxy-readonly/route-snapshot.sock (0660 root:cf-v4-ro)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject (never filled with expected value)',
+    },
+    {
+        'host': 'proxy',
+        'field': 'activePrimarySlot',
+        'type': 'str | None',
+        'rawUpstreamSource': '/etc/haproxy/haproxy.cfg + /run/haproxy/admin.sock (show stat) + watchdog.json',
+        'productionOwnerAndMode': 'root:root 0640 + root:haproxy 0660 (level admin) + root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter -> /run/cf-haproxy-readonly/route-snapshot.sock (0660 root:cf-v4-ro)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'activePrimaryEndpoint',
+        'type': 'str (EP-<12hex>) | None',
+        'rawUpstreamSource': '/etc/haproxy/haproxy.cfg + /run/haproxy/admin.sock (show stat) + status.json',
+        'productionOwnerAndMode': 'root:root 0640 + root:haproxy 0660 (level admin) + root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter (HMAC-anonymized in memory before socket write)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'upPrimaries',
+        'type': 'list[str]',
+        'rawUpstreamSource': '/run/haproxy/admin.sock (show stat) cross-checked with haproxy.cfg & watchdog.json',
+        'productionOwnerAndMode': 'root:haproxy 0660 (level admin) + root:root 0640 + root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter -> /run/cf-haproxy-readonly/route-snapshot.sock',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'activeBackup / activeBackupKnown',
+        'type': '(str | None) / bool(True)',
+        'rawUpstreamSource': '/run/haproxy/admin.sock (show stat) + watchdog.json backupDecision',
+        'productionOwnerAndMode': 'root:haproxy 0660 (level admin) + root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter -> /run/cf-haproxy-readonly/route-snapshot.sock',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject (distinguishes missing field from explicit None)',
+    },
+    {
+        'host': 'proxy',
+        'field': 'sanitizedSlotTable / haproxyBalance / haproxyCfgSha256 / statusAnonGeneration / watchdogAnonGeneration / generationCrossCheckOk / sandwichConsistent',
+        'type': 'list[dict] / str / str(64hex) / str(G-*) / str(G-*) / bool / bool(True)',
+        'rawUpstreamSource': 'Pre/Post sandwich over status.json + watchdog.json + haproxy.cfg + admin.sock',
+        'productionOwnerAndMode': 'root:root 0600/0640 + root:haproxy 0660',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter (inner sandwich) + dedicated_ro_user (outer pre/post snapshot check)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'proxySchedulePart.refreshStatus',
+        'type': 'dict{ok:bool, inProgress:bool, anonGen:G-*, checkedAt:num}',
+        'rawUpstreamSource': '/var/lib/cf-haproxy/refresh-status.json',
+        'productionOwnerAndMode': 'root:root 0600',
+        'directUnprivilegedReadable': False,
+        'readerIdentityInMinimalDesign': 'root trusted emitter -> /run/cf-haproxy-readonly/route-snapshot.sock',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1/Gate-3 reject',
+    },
+    # --- Host-Proxy-CT: world-readable / unprivileged sources read directly by <dedicated-ro-user> ---
+    {
+        'host': 'proxy',
+        'field': 'proxyLedgerReadable / proxyLedgerHealthy / proxyLedgerSeq / proxyLedgerSnapshotConsistent / proxyLedgerWatermarkTs / newLedgerRecords',
+        'type': 'bool(True) / bool(True) / int>=0 / bool(True) / float / list[dict]',
+        'rawUpstreamSource': '/var/lib/cf-haproxy/download-ledger.jsonl + download-ledger-meta.json',
+        'productionOwnerAndMode': 'root:root 0644 (parent /var/lib/cf-haproxy 0755, records already EP-*/G-* anonymized)',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'dedicated_ro_user direct read-only via capture_explicit_ledger_snapshot_readonly',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + 4-checkpoint strict bool(True) & 4-point cursor reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'watchdogBeaconPresent / watchdogBeaconFresh / watchdogActive / watchdogLastStartedTs / watchdogLastFinishedTs',
+        'type': 'bool / bool / bool / float / float',
+        'rawUpstreamSource': '/var/lib/cf-haproxy/watchdog-active.json',
+        'productionOwnerAndMode': 'root:root 0644',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'dedicated_ro_user direct read-only',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1/Gate-3 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'updaterStateKnown / updaterActive / linkRateKnown / linkDeltaBytes1s',
+        'type': 'bool(True) / bool / bool(True) / float',
+        'rawUpstreamSource': '/var/lib/cf-haproxy/update-active.json (0644 when present, absent when idle) + /proc/net/dev (0444)',
+        'productionOwnerAndMode': 'root:root 0644 (or absent) + procfs 0444',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'dedicated_ro_user direct read-only',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-1 reject',
+    },
+    {
+        'host': 'proxy',
+        'field': 'watchdogTimerStateKnown / nextWatchdogTimerTs / watchdogTimerPeriodSec / proxySchedulePart.proxyTimers',
+        'type': 'bool(True) / float / int / dict',
+        'rawUpstreamSource': 'systemctl show cf-haproxy-watchdog.timer cf-haproxy-watchdog.service cf-haproxy-update.timer + /proc/uptime',
+        'productionOwnerAndMode': 'systemd D-Bus read-only property query + procfs 0444',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'dedicated_ro_user direct read-only (no sudo)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + Gate-3 fail-closed timer horizon reject',
+    },
+    # --- Host-Meas-DockerHost: local unprivileged read-only sources ---
+    {
+        'host': 'measurement',
+        'field': 'measLedgerReadable / measLedgerHealthy / measLedgerSeq / measLedgerSnapshotConsistent / measLedgerWatermarkTs / newLedgerRecords / measurementBusy',
+        'type': 'bool(True) / bool(True) / int>=0 / bool(True) / float / list[dict] / bool',
+        'rawUpstreamSource': '/opt/cfdata/runtime/.cfdata-leases/{download-ledger.jsonl,download-ledger-meta.json,lease-files}',
+        'productionOwnerAndMode': 'service:service 0755 dir + 0644 ledger/meta files',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'local collector user on Host-Meas-DockerHost (zero SSH)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + 4-checkpoint strict bool(True) & 4-point cursor reject',
+    },
+    {
+        'host': 'measurement',
+        'field': 'measSchedulePart.{measurementTimers,nsbScheduleConfig,nsbScheduleState,proxyQualityMeta,retestPending,retestActive}',
+        'type': 'dict',
+        'rawUpstreamSource': 'systemctl show cfdata-{hk-watch,retest}.timer + cfdata-schedule*.json + cfdata-proxy-quality.json + retest/{active,pending}.json',
+        'productionOwnerAndMode': 'systemd D-Bus read-only + 0644 runtime/retest JSONs',
+        'directUnprivilegedReadable': True,
+        'readerIdentityInMinimalDesign': 'local collector user on Host-Meas-DockerHost (zero SSH)',
+        'missingOrUnreadablePolicy': 'COLLECTION_FAULT + dynamic 900s schedule gate fail-closed reject',
+    },
+)
+
+
+def _read_unix_stream_all(sock_path: str, *, payload: bytes = b'', timeout_sec: float = 2.5) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout_sec)
+        s.connect(sock_path)
+        if payload:
+            s.sendall(payload)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks: list[bytes] = []
+        while True:
+            c = s.recv(8192)
+            if not c:
+                break
+            chunks.append(c)
+        return b''.join(chunks).decode('utf-8', 'replace')
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def emit_trusted_sanitized_proxy_route_snapshot(
+    *,
+    state_dir: str | Path = '/var/lib/cf-haproxy',
+    cfg_path: str | Path = '/etc/haproxy/haproxy.cfg',
+    admin_sock: str | Path = '/run/haproxy/admin.sock',
+    now_wall_fn: Callable[[], float] = time.time,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Trusted root-side read-only snapshot producer on `Host-Proxy-CT`:
+    Reads `0600` `status.json`, `0600` `watchdog.json`, `0600` `refresh-status.json`, `0640` `haproxy.cfg`,
+    and `0660` `admin.sock` (`show stat` ONLY, zero arguments accepted from caller), performs Pre/Post
+    sandwich verification, and emits ONLY HMAC-anonymized (`EP-*` / `G-*`) route & refresh status fields."""
+    sdir = Path(state_dir)
+    cpath = Path(cfg_path)
+    asock = str(admin_sock)
+    m0 = mono_fn()
+
+    def _capture_raw_fence() -> dict[str, Any]:
+        return {
+            'statusDoc': json.loads((sdir / 'status.json').read_text(encoding='utf-8')),
+            'watchdogDoc': json.loads((sdir / 'watchdog.json').read_text(encoding='utf-8')),
+            'cfgText': cpath.read_text(encoding='utf-8'),
+            'showStatCsv': _read_unix_stream_all(asock, payload=b'show stat\n', timeout_sec=2.5),
+        }
+
+    try:
+        t_pre0 = mono_fn()
+        pre_raw = _capture_raw_fence()
+        pre_ms = round((mono_fn() - t_pre0) * 1000.0, 2)
+
+        ref_path = sdir / 'refresh-status.json'
+        if not ref_path.is_file():
+            return {
+                'schema': TRUSTED_SANITIZED_ROUTE_SCHEMA,
+                'ok': False,
+                'collectionFault': True,
+                'error': 'missing_refresh_status_json',
+                'emittedAtWallTs': round(float(now_wall_fn()), 6),
+            }
+        raw_ref = json.loads(ref_path.read_text(encoding='utf-8'))
+        if (
+            not isinstance(raw_ref, dict)
+            or type(raw_ref.get('ok')) is not bool
+            or type(raw_ref.get('inProgress')) is not bool
+            or raw_ref.get('sourceGeneratedAt') is None
+            or not isinstance(raw_ref.get('checkedAt'), (int, float))
+            or isinstance(raw_ref.get('checkedAt'), bool)
+        ):
+            return {
+                'schema': TRUSTED_SANITIZED_ROUTE_SCHEMA,
+                'ok': False,
+                'collectionFault': True,
+                'error': 'incomplete_or_invalid_refresh_status_json',
+                'emittedAtWallTs': round(float(now_wall_fn()), 6),
+            }
+        sanitized_refresh = {
+            'ok': raw_ref['ok'],
+            'inProgress': raw_ref['inProgress'],
+            'anonGen': anon_generation(raw_ref['sourceGeneratedAt']),
+            'checkedAt': raw_ref['checkedAt'],
+        }
+
+        mid_wall = round(float(now_wall_fn()), 6)
+        t_post0 = mono_fn()
+        post_raw = _capture_raw_fence()
+        post_ms = round((mono_fn() - t_post0) * 1000.0, 2)
+    except Exception as exc:
+        return {
+            'schema': TRUSTED_SANITIZED_ROUTE_SCHEMA,
+            'ok': False,
+            'collectionFault': True,
+            'error': f'trusted_emitter_read_failed:{type(exc).__name__}',
+            'emittedAtWallTs': round(float(now_wall_fn()), 6),
+        }
+
+    sw = evaluate_proxy_readonly_sandwich(
+        pre_raw,
+        {'ok': True, 'hostRole': 'proxy', 'observedAt': mid_wall},
+        post_raw,
+        current_manifest_exists=(sdir / 'current-manifest.json').exists(),
+        fixed_target_evidence_spec=None,
+    )
+    out_snap = {
+        'schema': TRUSTED_SANITIZED_ROUTE_SCHEMA,
+        'ok': bool(sw.get('ok') is True and not sw.get('collectionFault')),
+        'collectionFault': bool(sw.get('collectionFault')),
+        'emittedAtWallTs': mid_wall,
+        'proxyCurrentManifestExists': bool(sw.get('proxyCurrentManifestExists')),
+        'sandwichConsistent': sw.get('sandwichConsistent'),
+        'sandwichDriftReasons': list(sw.get('sandwichDriftReasons') or []),
+        'routeCrossCheckOk': sw.get('routeCrossCheckOk'),
+        'routeCrossCheckReason': sw.get('routeCrossCheckReason'),
+        'haproxyBalance': sw.get('haproxyBalance'),
+        'haproxyCfgSha256': sw.get('haproxyCfgSha256'),
+        'statusAnonGeneration': sw.get('statusAnonGeneration'),
+        'watchdogAnonGeneration': sw.get('watchdogAnonGeneration'),
+        'generationCrossCheckOk': sw.get('generationCrossCheckOk'),
+        'selectedSetMatchesCfgAndRuntime': sw.get('selectedSetMatchesCfgAndRuntime'),
+        'selectedCount': sw.get('selectedCount'),
+        'managedIpv4ServerCount': sw.get('managedIpv4ServerCount'),
+        'runtimeServerCount': sw.get('runtimeServerCount'),
+        'selectedOrderDiffersFromCfgSlotOrder': sw.get('selectedOrderDiffersFromCfgSlotOrder'),
+        'slotMappingSource': sw.get('slotMappingSource'),
+        'currentGeneration': sw.get('currentGeneration'),
+        'activePrimarySlot': sw.get('activePrimarySlot'),
+        'activePrimaryEndpoint': sw.get('activePrimaryEndpoint'),
+        'upPrimaries': sw.get('upPrimaries'),
+        'activeBackup': sw.get('activeBackup'),
+        'activeBackupKnown': sw.get('activeBackupKnown'),
+        'backupTrafficState': sw.get('backupTrafficState'),
+        'standbyUpBackups': sw.get('standbyUpBackups'),
+        'standbyUpBackupsCount': sw.get('standbyUpBackupsCount'),
+        'trafficBearingBackups': sw.get('trafficBearingBackups'),
+        'fixedTargetEvidenceChain': sw.get('fixedTargetEvidenceChain'),
+        'fixedPathConfirmed': sw.get('fixedPathConfirmed'),
+        'fixedPathReason': sw.get('fixedPathReason'),
+        'sanitizedSlotTable': sw.get('sanitizedSlotTable'),
+        'refreshStatus': sanitized_refresh,
+        'emitterTimingMs': {
+            'preFenceMs': pre_ms,
+            'postFenceMs': post_ms,
+            'totalEmitterMs': round((mono_fn() - m0) * 1000.0, 2),
+        },
+    }
+    serialized = json.dumps(out_snap, separators=(',', ':'))
+    for m_ip in _TRUSTED_EMITTER_IPV4_RE.finditer(serialized):
+        try:
+            ip_v = ipaddress.ip_address(m_ip.group(0))
+            if not ip_v.is_loopback:
+                return {
+                    'schema': TRUSTED_SANITIZED_ROUTE_SCHEMA,
+                    'ok': False,
+                    'collectionFault': True,
+                    'error': 'trusted_emitter_raw_ip_guard_triggered',
+                    'emittedAtWallTs': mid_wall,
+                }
+        except ValueError:
+            continue
+    return out_snap
+
+
+def validate_single_trusted_sanitized_route_snapshot(
+    snap: Any,
+    *,
+    ref_wall_ts: float,
+    max_age_sec: float = 2.5,
+) -> tuple[bool, str]:
+    """Fail-closed field-completeness, type, freshness, and OPSEC validation for a trusted route snapshot."""
+    if not isinstance(snap, dict):
+        return False, 'trusted_snapshot_not_dict'
+    if snap.get('schema') != TRUSTED_SANITIZED_ROUTE_SCHEMA:
+        return False, f"trusted_snapshot_bad_schema:{snap.get('schema')}"
+    if snap.get('ok') is not True or snap.get('collectionFault') is True:
+        return False, f"trusted_snapshot_fault:{snap.get('error') or snap.get('routeCrossCheckReason') or 'not_ok'}"
+    if not is_strict_bool_true(snap.get('sandwichConsistent')):
+        return False, 'trusted_snapshot_inner_sandwich_inconsistent'
+    if not is_strict_bool_true(snap.get('routeCrossCheckOk')):
+        return False, f"trusted_snapshot_route_crosscheck_failed:{snap.get('routeCrossCheckReason')}"
+
+    em_ts = _finite_pos_ts(snap.get('emittedAtWallTs'))
+    if em_ts is None:
+        return False, 'trusted_snapshot_missing_emittedAtWallTs'
+    age_s = float(ref_wall_ts) - em_ts
+    if age_s < -0.200 or age_s > float(max_age_sec):
+        return False, f'trusted_snapshot_stale_or_future:age={round(age_s, 3)}s'
+
+    req_keys = (
+        'currentGeneration',
+        'activePrimarySlot',
+        'activePrimaryEndpoint',
+        'upPrimaries',
+        'activeBackup',
+        'activeBackupKnown',
+        'haproxyBalance',
+        'haproxyCfgSha256',
+        'statusAnonGeneration',
+        'watchdogAnonGeneration',
+        'generationCrossCheckOk',
+        'sanitizedSlotTable',
+        'proxyCurrentManifestExists',
+        'refreshStatus',
+    )
+    missing_k = [k for k in req_keys if k not in snap]
+    if missing_k:
+        return False, f"trusted_snapshot_missing_required_fields:{','.join(missing_k)}"
+
+    cur_gen = snap.get('currentGeneration')
+    if not isinstance(cur_gen, str) or not cur_gen.startswith('G-') or cur_gen in ('G-none', 'G-00000000'):
+        return False, 'trusted_snapshot_invalid_currentGeneration'
+    for gk in ('statusAnonGeneration', 'watchdogAnonGeneration'):
+        gv = snap.get(gk)
+        if not isinstance(gv, str) or not gv.startswith('G-') or gv in ('G-none', 'G-00000000'):
+            return False, f'trusted_snapshot_invalid_{gk}'
+    if not is_strict_bool_true(snap.get('generationCrossCheckOk')):
+        return False, 'trusted_snapshot_generation_crosscheck_not_true'
+    up_pri = snap.get('upPrimaries')
+    if not isinstance(up_pri, list) or any(not isinstance(x, str) or not x for x in up_pri):
+        return False, 'trusted_snapshot_invalid_upPrimaries'
+    if not is_strict_bool_true(snap.get('activeBackupKnown')):
+        return False, 'trusted_snapshot_activeBackupKnown_not_true'
+    act_bk = snap.get('activeBackup')
+    if act_bk is not None and (not isinstance(act_bk, str) or not act_bk):
+        return False, 'trusted_snapshot_invalid_activeBackup'
+    act_slot = snap.get('activePrimarySlot')
+    if act_slot is not None and (not isinstance(act_slot, str) or not act_slot):
+        return False, 'trusted_snapshot_invalid_activePrimarySlot'
+    act_ep = snap.get('activePrimaryEndpoint')
+    if act_ep is not None and (not isinstance(act_ep, str) or not act_ep.startswith('EP-') or act_ep == 'EP-none'):
+        return False, 'trusted_snapshot_invalid_activePrimaryEndpoint'
+    bal = snap.get('haproxyBalance')
+    if not isinstance(bal, str) or not bal.strip():
+        return False, 'trusted_snapshot_missing_haproxyBalance'
+    cfg_sha = snap.get('haproxyCfgSha256')
+    if not isinstance(cfg_sha, str) or len(cfg_sha) != 64:
+        return False, 'trusted_snapshot_invalid_haproxyCfgSha256'
+
+    slots = snap.get('sanitizedSlotTable')
+    if not isinstance(slots, list) or len(slots) == 0:
+        return False, 'trusted_snapshot_empty_sanitizedSlotTable'
+    for sr in slots:
+        if not isinstance(sr, dict):
+            return False, 'trusted_snapshot_invalid_slot_row'
+        for sk in ('slot', 'role', 'anonEndpoint', 'runtimeStatus'):
+            if not isinstance(sr.get(sk), str) or not sr.get(sk):
+                return False, f'trusted_snapshot_slot_missing_{sk}'
+        ep_val = str(sr['anonEndpoint'])
+        role_val = str(sr['role'])
+        if role_val == 'dns_fallback_backup':
+            if not ep_val.startswith(('EP-', 'DNS-')) or ep_val in ('EP-none', 'DNS-none'):
+                return False, 'trusted_snapshot_dns_slot_not_anonymized'
+        else:
+            if not ep_val.startswith('EP-') or ep_val == 'EP-none':
+                return False, 'trusted_snapshot_slot_endpoint_not_anonymized'
+
+    ref_st = snap.get('refreshStatus')
+    if (
+        not isinstance(ref_st, dict)
+        or type(ref_st.get('ok')) is not bool
+        or type(ref_st.get('inProgress')) is not bool
+        or not isinstance(ref_st.get('anonGen'), str)
+        or not str(ref_st['anonGen']).startswith('G-')
+        or not isinstance(ref_st.get('checkedAt'), (int, float))
+        or isinstance(ref_st.get('checkedAt'), bool)
+    ):
+        return False, 'trusted_snapshot_invalid_refreshStatus'
+
+    # Final raw-IP OPSEC guard on received snapshot
+    blob = json.dumps(snap, separators=(',', ':'))
+    for m_ip in _TRUSTED_EMITTER_IPV4_RE.finditer(blob):
+        try:
+            if not ipaddress.ip_address(m_ip.group(0)).is_loopback:
+                return False, f'trusted_snapshot_contains_raw_ip:{m_ip.group(0)}'
+        except ValueError:
+            continue
+    return True, 'ok'
+
+
+def _trusted_snapshot_route_fingerprint(snap: dict[str, Any]) -> tuple[Any, ...]:
+    slot_fp = tuple(
+        (r.get('slot'), r.get('role'), r.get('anonEndpoint'), r.get('runtimeStatus'))
+        for r in (snap.get('sanitizedSlotTable') or [])
+        if isinstance(r, dict)
+    )
+    return (
+        snap.get('currentGeneration'),
+        snap.get('statusAnonGeneration'),
+        snap.get('watchdogAnonGeneration'),
+        snap.get('haproxyCfgSha256'),
+        tuple(snap.get('upPrimaries') or []),
+        snap.get('activeBackup'),
+        snap.get('activePrimarySlot'),
+        snap.get('activePrimaryEndpoint'),
+        snap.get('haproxyBalance'),
+        slot_fp,
+    )
+
+
+def merge_trusted_sanitized_route_sandwich_with_body(
+    pre_snap: Any,
+    body_dump: dict[str, Any],
+    post_snap: Any,
+    *,
+    now_wall_ts: float,
+    max_snapshot_age_sec: float = 2.5,
+) -> dict[str, Any]:
+    """Combine pre- and post-observation sanitized route snapshots with unprivileged `body_dump` (`0644`
+    download ledger, `0644` watchdog beacon, `/proc/net/dev`). Fails closed on any missing field, stale
+    timestamp, or pre-vs-post route/generation drift."""
+    if not isinstance(body_dump, dict) or body_dump.get('ok') is not True:
+        err = (body_dump or {}).get('error') if isinstance(body_dump, dict) else 'invalid_body_dump'
+        return {
+            'ok': False,
+            'collectionFault': True,
+            'error': f'proxy_body_state_failed:{err or "not_ok"}',
+            'sandwichConsistent': False,
+        }
+
+    ok_pre, rsn_pre = validate_single_trusted_sanitized_route_snapshot(
+        pre_snap, ref_wall_ts=now_wall_ts, max_age_sec=max_snapshot_age_sec
+    )
+    if not ok_pre:
+        return {
+            'ok': False,
+            'collectionFault': True,
+            'error': f'pre_trusted_snapshot_invalid:{rsn_pre}',
+            'sandwichConsistent': False,
+            'routeCrossCheckOk': False,
+            'routeCrossCheckReason': f'pre_trusted_snapshot_invalid:{rsn_pre}',
+        }
+
+    ok_post, rsn_post = validate_single_trusted_sanitized_route_snapshot(
+        post_snap, ref_wall_ts=now_wall_ts, max_age_sec=max_snapshot_age_sec
+    )
+    if not ok_post:
+        return {
+            'ok': False,
+            'collectionFault': True,
+            'error': f'post_trusted_snapshot_invalid:{rsn_post}',
+            'sandwichConsistent': False,
+            'routeCrossCheckOk': False,
+            'routeCrossCheckReason': f'post_trusted_snapshot_invalid:{rsn_post}',
+        }
+
+    if float(post_snap['emittedAtWallTs']) < float(pre_snap['emittedAtWallTs']) - 0.002:
+        return {
+            'ok': False,
+            'collectionFault': True,
+            'error': 'trusted_snapshot_timestamp_regressed_between_pre_and_post',
+            'sandwichConsistent': False,
+            'routeCrossCheckOk': False,
+        }
+
+    if _trusted_snapshot_route_fingerprint(pre_snap) != _trusted_snapshot_route_fingerprint(post_snap):
+        return {
+            'ok': False,
+            'collectionFault': True,
+            'error': 'pre_post_state_drift_invalidated:trusted_route_snapshot_changed_between_pre_and_post_read',
+            **{k: v for k, v in body_dump.items() if k != 'hostRole'},
+            'proxyCurrentManifestExists': bool(post_snap['proxyCurrentManifestExists']),
+            'sandwichConsistent': False,
+            'sandwichDriftReasons': ['trusted_route_snapshot_changed_between_pre_and_post_read'],
+            'routeCrossCheckOk': False,
+            'routeCrossCheckReason': 'pre_post_state_drift_invalidated:trusted_route_snapshot_changed_mid_read',
+            'haproxyBalance': post_snap['haproxyBalance'],
+            'haproxyCfgSha256': post_snap['haproxyCfgSha256'],
+            'currentGeneration': None,
+            'activePrimarySlot': None,
+            'activePrimaryEndpoint': None,
+            'upPrimaries': None,
+            'activeBackupKnown': False,
+            'sanitizedSlotTable': post_snap['sanitizedSlotTable'],
+            'fixedPathConfirmed': False,
+            'fixedPathReason': 'pre_post_state_drift_invalidated',
+            '_trustedRefreshStatus': post_snap['refreshStatus'],
+        }
+
+    return {
+        'ok': True,
+        'collectionFault': False,
+        **{k: v for k, v in body_dump.items() if k != 'hostRole'},
+        'proxyCurrentManifestExists': bool(post_snap['proxyCurrentManifestExists']),
+        'sandwichConsistent': True,
+        'sandwichDriftReasons': [],
+        'haproxyBalance': post_snap['haproxyBalance'],
+        'haproxyCfgSha256': post_snap['haproxyCfgSha256'],
+        'statusAnonGeneration': post_snap['statusAnonGeneration'],
+        'watchdogAnonGeneration': post_snap['watchdogAnonGeneration'],
+        'generationCrossCheckOk': bool(post_snap['generationCrossCheckOk']),
+        'selectedSetMatchesCfgAndRuntime': bool(post_snap.get('selectedSetMatchesCfgAndRuntime')),
+        'selectedCount': post_snap.get('selectedCount'),
+        'managedIpv4ServerCount': post_snap.get('managedIpv4ServerCount'),
+        'runtimeServerCount': post_snap.get('runtimeServerCount'),
+        'selectedOrderDiffersFromCfgSlotOrder': bool(post_snap.get('selectedOrderDiffersFromCfgSlotOrder')),
+        'slotMappingSource': str(post_snap.get('slotMappingSource') or 'trusted_sanitized_route_emitter'),
+        'sanitizedSlotTable': list(post_snap['sanitizedSlotTable']),
+        'routeCrossCheckOk': True,
+        'routeCrossCheckReason': 'four_source_cross_check_ok_via_trusted_sanitized_emitter',
+        'currentGeneration': post_snap['currentGeneration'],
+        'activePrimarySlot': post_snap['activePrimarySlot'],
+        'activePrimaryEndpoint': post_snap['activePrimaryEndpoint'],
+        'upPrimaries': list(post_snap['upPrimaries']),
+        'activeBackup': post_snap['activeBackup'],
+        'activeBackupKnown': True,
+        'backupTrafficState': str(post_snap.get('backupTrafficState') or 'idle_standby_zero_sessions'),
+        'standbyUpBackups': list(post_snap.get('standbyUpBackups') or []),
+        'standbyUpBackupsCount': int(post_snap.get('standbyUpBackupsCount') or 0),
+        'trafficBearingBackups': list(post_snap.get('trafficBearingBackups') or []),
+        'fixedTargetEvidenceChain': post_snap.get('fixedTargetEvidenceChain'),
+        'fixedPathConfirmed': bool(post_snap.get('fixedPathConfirmed')),
+        'fixedPathReason': str(post_snap.get('fixedPathReason') or 'unconfirmed_client_path_no_verifiable_fixed_target_chain'),
+        '_trustedRefreshStatus': dict(post_snap['refreshStatus']),
+    }
+
+
 # ============================================================================
 # 7. Remote Read-Only SSH Payloads (Proxy & Measurement) with [R0, R1, R2] Clock Brackets & Dynamic Timers
 # ============================================================================
@@ -6045,16 +6609,221 @@ def parse_constrained_proxy_original_command(raw_cmd: str | None) -> tuple[bool,
     return False, 'rejected_disallowed_command', None
 
 
+def build_trusted_root_sanitized_route_emitter_script(
+    *,
+    state_dir: str = '/var/lib/cf-haproxy',
+    cfg_path: str = '/etc/haproxy/haproxy.cfg',
+    admin_sock: str = '/run/haproxy/admin.sock',
+    listen_sock: str = '/run/cf-haproxy-readonly/route-snapshot.sock',
+    sock_mode: int = 0o660,
+) -> str:
+    """Generate the Stage A minimal root-side read-only UNIX socket emitter script for `Host-Proxy-CT`.
+    Reads `0600`/`0640`/`0660` proxy files internally as `root`, accepts ZERO client input arguments,
+    and writes ONLY HMAC-anonymized (`EP-*`/`G-*`) route & refresh JSON snapshots to `listen_sock`."""
+    adapter_src = Path(__file__).resolve().read_text(encoding='utf-8')
+    marker = "\n# --- REMOTE SCRIPT BOUNDARY ---\n"
+    base_code = adapter_src.split(marker, 1)[0]
+    clean_base = base_code.split('\n', 1)[1] if base_code.startswith('#!') else base_code
+    return (
+        "#!/usr/bin/python3 -B\n"
+        + clean_base
+        + f"""
+
+def _emitter_daemon_main() -> int:
+    import socketserver as _ss
+    lp = Path({listen_sock!r})
+    lp.parent.mkdir(parents=True, mode=0o750, exist_ok=True)
+    if lp.exists():
+        lp.unlink()
+
+    class _UnixSrv(_ss.ThreadingMixIn, _ss.UnixStreamServer):
+        daemon_threads = True
+
+    class _Handler(_ss.BaseRequestHandler):
+        def handle(self) -> None:
+            snap = emit_trusted_sanitized_proxy_route_snapshot(
+                state_dir={state_dir!r},
+                cfg_path={cfg_path!r},
+                admin_sock={admin_sock!r},
+            )
+            try:
+                self.request.sendall((json.dumps(snap, separators=(',', ':')) + '\\n').encode('utf-8'))
+            except OSError:
+                pass
+
+    srv = _UnixSrv(str(lp), _Handler)
+    os.chmod(str(lp), {int(sock_mode)})
+    try:
+        srv.serve_forever(poll_interval=0.1)
+    finally:
+        srv.server_close()
+        lp.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == '__main__':
+    import sys as _s
+    _s.exit(_emitter_daemon_main())
+"""
+    )
+
+
+class TrustedSanitizedRouteSocketServer:
+    """In-process / loopback `AF_UNIX` read-only sanitized route emitter server for offline simulation & Stage A testing."""
+
+    def __init__(
+        self,
+        *,
+        listen_sock: Path,
+        state_dir: Path,
+        cfg_path: Path,
+        admin_sock: Path,
+        sock_mode: int = 0o660,
+        snapshot_mutator_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.listen_sock = Path(listen_sock)
+        self.state_dir = Path(state_dir)
+        self.cfg_path = Path(cfg_path)
+        self.admin_sock = Path(admin_sock)
+        self.sock_mode = int(sock_mode)
+        self.snapshot_mutator_fn = snapshot_mutator_fn
+        self._srv: Any = None
+        self.requests_served: int = 0
+
+    def start(self) -> None:
+        import socketserver as _ss
+        outer = self
+        self.listen_sock.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(str(self.listen_sock)):
+            self.listen_sock.unlink()
+
+        class _UnixSrv(_ss.ThreadingMixIn, _ss.UnixStreamServer):
+            daemon_threads = True
+
+        class _Handler(_ss.BaseRequestHandler):
+            def handle(self) -> None:
+                # Unidirectional read-only contract: never execute or parse client bytes!
+                outer.requests_served += 1
+                snap = emit_trusted_sanitized_proxy_route_snapshot(
+                    state_dir=outer.state_dir,
+                    cfg_path=outer.cfg_path,
+                    admin_sock=outer.admin_sock,
+                )
+                if outer.snapshot_mutator_fn is not None:
+                    snap = outer.snapshot_mutator_fn(copy.deepcopy(snap))
+                try:
+                    self.request.sendall((json.dumps(snap, separators=(',', ':')) + '\n').encode('utf-8'))
+                except OSError:
+                    pass
+
+        self._srv = _UnixSrv(str(self.listen_sock), _Handler)
+        os.chmod(str(self.listen_sock), self.sock_mode)
+        threading.Thread(target=self._srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
+
+    def stop(self) -> None:
+        if self._srv is not None:
+            self._srv.shutdown()
+            self._srv.server_close()
+            self._srv = None
+        if os.path.lexists(str(self.listen_sock)):
+            self.listen_sock.unlink()
+
+
+def audit_dedicated_readonly_permission_invariants(
+    *,
+    dedicated_uid: int,
+    dedicated_gids: list[int] | set[int],
+    dedicated_ro_gid: int,
+    forbidden_management_gids: list[int] | set[int],
+    file_owner_group_modes: dict[str, tuple[int, int, int]],
+) -> dict[str, Any]:
+    """Verify Stage A least-privilege invariants against production security constraints:
+      1. `<dedicated-ro-user>` MUST NOT be root (`uid != 0`) and MUST NOT belong to `root` (`0`),
+         `admin.sock`'s group (`haproxy`), or any management group (`sudo`, `adm`).
+      2. `/run/haproxy/admin.sock` MUST NOT be world-accessible (`mode & 0o007 == 0`) or readable by `<dedicated-ro-user>`.
+      3. `status.json`, `watchdog.json`, and `refresh-status.json` MUST remain `0600` (`root:root`, `mode & 0o077 == 0`);
+         `/etc/haproxy/haproxy.cfg` MUST remain `<= 0640` (`root:root`, `mode & 0o007 == 0`, group not in `dedicated_gids`).
+      4. `/run/cf-haproxy-readonly/route-snapshot.sock` MUST be `0660` (`root:<dedicated-ro-group>`, `mode & 0o007 == 0`).
+      5. `download-ledger.jsonl`, `download-ledger-meta.json`, and `watchdog-active.json` are `0644` world-readable (no write bits for group/other).
+    `file_owner_group_modes` maps logical name -> `(st_uid, st_gid, st_mode_octal)`."""
+    violations: list[str] = []
+    d_gids = {int(g) for g in dedicated_gids}
+    mgmt_gids = {0} | {int(g) for g in forbidden_management_gids}
+
+    if int(dedicated_uid) == 0:
+        violations.append('dedicated_account_must_not_be_root_uid_0')
+    overlap_mgmt = sorted(d_gids & mgmt_gids)
+    if overlap_mgmt:
+        violations.append(f'dedicated_account_in_forbidden_management_group:{overlap_mgmt}')
+    if int(dedicated_ro_gid) in mgmt_gids:
+        violations.append('dedicated_ro_group_overlaps_management_group')
+
+    if 'admin.sock' not in file_owner_group_modes:
+        violations.append('missing_file_spec:admin.sock')
+    else:
+        a_uid, a_gid, a_mode = file_owner_group_modes['admin.sock']
+        a_perm = a_mode & 0o777
+        if (a_perm & 0o007) != 0:
+            violations.append(f'admin_sock_exposed_to_world:{oct(a_perm)}')
+        if a_uid == int(dedicated_uid) or (a_gid in d_gids and (a_perm & 0o070) != 0):
+            violations.append('admin_sock_accessible_to_dedicated_readonly_account')
+
+    for f600 in ('status.json', 'watchdog.json', 'refresh-status.json'):
+        if f600 not in file_owner_group_modes:
+            violations.append(f'missing_file_spec:{f600}')
+            continue
+        f_uid, f_gid, f_mode = file_owner_group_modes[f600]
+        f_perm = f_mode & 0o777
+        if f_uid != 0 or f_gid != 0 or (f_perm & 0o077) != 0:
+            violations.append(f'protected_file_permissions_relaxed:{f600}:{f_uid}:{f_gid}:{oct(f_perm)}')
+
+    if 'haproxy.cfg' not in file_owner_group_modes:
+        violations.append('missing_file_spec:haproxy.cfg')
+    else:
+        c_uid, c_gid, c_mode = file_owner_group_modes['haproxy.cfg']
+        c_perm = c_mode & 0o777
+        if c_uid != 0 or c_gid != 0 or (c_perm & 0o007) != 0 or (c_perm & 0o020) != 0 or c_gid in d_gids:
+            violations.append(f'haproxy_cfg_permissions_relaxed:{c_uid}:{c_gid}:{oct(c_perm)}')
+
+    if 'route-snapshot.sock' not in file_owner_group_modes:
+        violations.append('missing_file_spec:route-snapshot.sock')
+    else:
+        s_uid, s_gid, s_mode = file_owner_group_modes['route-snapshot.sock']
+        s_perm = s_mode & 0o777
+        if s_uid != 0 or s_gid != int(dedicated_ro_gid) or s_perm != 0o660:
+            violations.append(f'trusted_route_sock_bad_owner_or_mode:{s_uid}:{s_gid}:{oct(s_perm)}')
+
+    for f644 in ('download-ledger.jsonl', 'download-ledger-meta.json', 'watchdog-active.json'):
+        if f644 not in file_owner_group_modes:
+            violations.append(f'missing_file_spec:{f644}')
+            continue
+        _, _, m644 = file_owner_group_modes[f644]
+        p644 = m644 & 0o777
+        if (p644 & 0o022) != 0 or (p644 & 0o004) == 0:
+            violations.append(f'unprivileged_readonly_file_bad_mode:{f644}:{oct(p644)}')
+
+    return {
+        'ok': len(violations) == 0,
+        'violations': violations,
+    }
+
+
 def build_constrained_proxy_forced_command_script(
     *,
     state_dir: str = '/var/lib/cf-haproxy',
     cfg_path: str = '/etc/haproxy/haproxy.cfg',
     admin_sock: str = '/run/haproxy/admin.sock',
     probe_script: str = '/usr/local/sbin/cf_controlled_probe.py',
+    trusted_route_sock: str | None = None,
 ) -> str:
     """Generate the self-contained forced-command read-only Python responder for `Host-Proxy-CT`
     (`authorized_keys`: `command="/usr/local/libexec/cf-v4-proxy-readonly-dump",restrict`).
-    Never reads arbitrary Python from stdin; parses `SSH_ORIGINAL_COMMAND` strictly."""
+    - When `trusted_route_sock` is set (Stage A unprivileged `<dedicated-ro-user>` deployment, e.g.
+      `'/run/cf-haproxy-readonly/route-snapshot.sock'`), queries ONLY the sanitized read-only emitter
+      socket + `0644` ledger/beacon/`systemctl` without ever opening `admin.sock`, `status.json`,
+      `watchdog.json`, `refresh-status.json`, or `haproxy.cfg`, and NEVER falls back to direct/privileged reads.
+    - Fails closed with structured `{"ok": false, "collectionFault": true, ...}` JSON on any `PermissionError`,
+      missing file, or missing field."""
     adapter_src = Path(__file__).resolve().read_text(encoding='utf-8')
     marker = "\n# --- REMOTE SCRIPT BOUNDARY ---\n"
     base_code = adapter_src.split(marker, 1)[0]
@@ -6086,34 +6855,8 @@ def _forced_proxy_entry() -> int:
     sdir = Path({state_dir!r})
     cpath = Path({cfg_path!r})
     sock_path = {admin_sock!r}
+    trusted_sock = {trusted_route_sock!r}
     pscript = Path({probe_script!r})
-    for _d in (str(pscript.parent), '/usr/local/sbin', '/usr/local/libexec'):
-        if _d not in _sys.path and Path(_d).is_dir():
-            _sys.path.insert(0, _d)
-    import cf_controlled_probe as _ccp
-
-    def _read_stat(sp: str) -> str:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(2.5)
-        s.connect(sp)
-        s.sendall(b'show stat\\n')
-        s.shutdown(socket.SHUT_WR)
-        chunks = []
-        while True:
-            c = s.recv(8192)
-            if not c:
-                break
-            chunks.append(c)
-        s.close()
-        return b''.join(chunks).decode('utf-8', 'replace')
-
-    def _fence():
-        return {{
-            'statusDoc': json.loads((sdir / 'status.json').read_text(encoding='utf-8')),
-            'watchdogDoc': json.loads((sdir / 'watchdog.json').read_text(encoding='utf-8')),
-            'cfgText': cpath.read_text(encoding='utf-8'),
-            'showStatCsv': _read_stat(sock_path),
-        }}
 
     def _tail_by_cat(lp: Path, max_b: int = 65536) -> dict:
         if not lp.is_file() or lp.stat().st_size <= 0:
@@ -6135,55 +6878,123 @@ def _forced_proxy_entry() -> int:
                     pass
         return by_c
 
-    t_pre0 = time.monotonic()
-    pre_raw = _fence()
-    pre_ms = round((time.monotonic() - t_pre0) * 1000.0, 2)
-    t_b0 = time.monotonic()
-    body_dump = _ccp.collect_single_host_state('proxy', sdir, since_seq=None, query_systemd=True)
-    lsnap = capture_explicit_ledger_snapshot_readonly(sdir, 'proxy', since_seq=since_val)
-    body_dump['proxyLedgerReadable'] = lsnap['ledgerReadable']
-    body_dump['proxyLedgerHealthy'] = lsnap['ledgerHealthy']
-    body_dump['proxyLedgerSeq'] = lsnap['ledgerSeq']
-    body_dump['proxyLedgerSnapshotConsistent'] = lsnap['ledgerSnapshotConsistent']
-    body_dump['proxyLedgerSnapshotBoundaryMode'] = lsnap['ledgerSnapshotBoundaryMode']
-    body_dump['proxyLedgerSnapshotReason'] = lsnap['ledgerSnapshotReason']
-    if lsnap['ledgerWatermarkTs'] is not None:
-        body_dump['proxyLedgerWatermarkTs'] = lsnap['ledgerWatermarkTs']
-    body_ms = round((time.monotonic() - t_b0) * 1000.0, 2)
-    up_sec = float(Path('/proc/uptime').read_text().split()[0])
-    tm_p = subprocess.run(
-        ['systemctl', 'show', 'cf-haproxy-watchdog.timer', 'cf-haproxy-watchdog.service', 'cf-haproxy-update.timer',
-         '-p', 'Id', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'NextElapseUSecRealtime',
-         '-p', 'NextElapseUSecMonotonic', '-p', 'LastTriggerUSec', '-p', 'RandomizedDelayUSec',
-         '-p', 'TimersCalendar', '-p', 'TimersMonotonic'],
-        capture_output=True, text=True, timeout=1.5, check=False,
-    )
-    p_timers = parse_systemd_multi_timers_show(
-        tm_p.stdout if tm_p.returncode == 0 else '',
-        parse_realtime_fn=_ccp.parse_systemd_realtime_timestamp,
-        parse_duration_fn=_ccp.parse_systemd_duration_sec,
-        host_uptime_sec=up_sec,
-        host_wall_ts=time.time(),
-    )
-    ref_doc = None
-    if (sdir / 'refresh-status.json').is_file():
-        rr = json.loads((sdir / 'refresh-status.json').read_text(encoding='utf-8'))
-        if isinstance(rr, dict):
+    try:
+        for _d in (str(pscript.parent), '/usr/local/sbin', '/usr/local/libexec'):
+            if _d not in _sys.path and Path(_d).is_dir():
+                _sys.path.insert(0, _d)
+        import cf_controlled_probe as _ccp
+
+        t_pre0 = time.monotonic()
+        if trusted_sock is not None:
+            pre_snap = json.loads(_read_unix_stream_all(str(trusted_sock), payload=b'', timeout_sec=2.5))
+            pre_raw = None
+        else:
+            pre_snap = None
+            pre_raw = {{
+                'statusDoc': json.loads((sdir / 'status.json').read_text(encoding='utf-8')),
+                'watchdogDoc': json.loads((sdir / 'watchdog.json').read_text(encoding='utf-8')),
+                'cfgText': cpath.read_text(encoding='utf-8'),
+                'showStatCsv': _read_unix_stream_all(sock_path, payload=b'show stat\\n', timeout_sec=2.5),
+            }}
+        pre_ms = round((time.monotonic() - t_pre0) * 1000.0, 2)
+
+        t_b0 = time.monotonic()
+        body_dump = _ccp.collect_single_host_state('proxy', sdir, since_seq=None, query_systemd=True)
+        lsnap = capture_explicit_ledger_snapshot_readonly(sdir, 'proxy', since_seq=since_val)
+        body_dump['proxyLedgerReadable'] = lsnap['ledgerReadable']
+        body_dump['proxyLedgerHealthy'] = lsnap['ledgerHealthy']
+        body_dump['proxyLedgerSeq'] = lsnap['ledgerSeq']
+        body_dump['proxyLedgerSnapshotConsistent'] = lsnap['ledgerSnapshotConsistent']
+        body_dump['proxyLedgerSnapshotBoundaryMode'] = lsnap['ledgerSnapshotBoundaryMode']
+        body_dump['proxyLedgerSnapshotReason'] = lsnap['ledgerSnapshotReason']
+        if lsnap['ledgerWatermarkTs'] is not None:
+            body_dump['proxyLedgerWatermarkTs'] = lsnap['ledgerWatermarkTs']
+        body_ms = round((time.monotonic() - t_b0) * 1000.0, 2)
+
+        up_sec = float(Path('/proc/uptime').read_text().split()[0])
+        tm_p = subprocess.run(
+            ['systemctl', 'show', 'cf-haproxy-watchdog.timer', 'cf-haproxy-watchdog.service', 'cf-haproxy-update.timer',
+             '-p', 'Id', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'NextElapseUSecRealtime',
+             '-p', 'NextElapseUSecMonotonic', '-p', 'LastTriggerUSec', '-p', 'RandomizedDelayUSec',
+             '-p', 'TimersCalendar', '-p', 'TimersMonotonic'],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        p_timers = parse_systemd_multi_timers_show(
+            tm_p.stdout if tm_p.returncode == 0 else '',
+            parse_realtime_fn=_ccp.parse_systemd_realtime_timestamp,
+            parse_duration_fn=_ccp.parse_systemd_duration_sec,
+            host_uptime_sec=up_sec,
+            host_wall_ts=time.time(),
+        )
+
+        t_post0 = time.monotonic()
+        if trusted_sock is not None:
+            post_snap = json.loads(_read_unix_stream_all(str(trusted_sock), payload=b'', timeout_sec=2.5))
+            post_ms = round((time.monotonic() - t_post0) * 1000.0, 2)
+            res = merge_trusted_sanitized_route_sandwich_with_body(
+                pre_snap,
+                body_dump,
+                post_snap,
+                now_wall_ts=time.time(),
+            )
+            ref_doc = res.pop('_trustedRefreshStatus', None)
+        else:
+            rr = json.loads((sdir / 'refresh-status.json').read_text(encoding='utf-8'))
+            if not isinstance(rr, dict) or type(rr.get('ok')) is not bool or type(rr.get('inProgress')) is not bool or rr.get('sourceGeneratedAt') is None:
+                raise ValueError('incomplete_refresh_status_json')
             ref_doc = {{'ok': rr.get('ok'), 'inProgress': rr.get('inProgress'), 'anonGen': anon_generation(rr.get('sourceGeneratedAt')), 'checkedAt': rr.get('checkedAt')}}
-    t_post0 = time.monotonic()
-    post_raw = _fence()
-    post_ms = round((time.monotonic() - t_post0) * 1000.0, 2)
-    res = evaluate_proxy_readonly_sandwich(pre_raw, body_dump, post_raw, current_manifest_exists=(sdir / 'current-manifest.json').exists(), fixed_target_evidence_spec=None)
-    res['proxySchedulePart'] = {{'ok': tm_p.returncode == 0, 'proxyTimers': p_timers, 'refreshStatus': ref_doc, 'proxyLedgerTailByCategory': _tail_by_cat(sdir / 'download-ledger.jsonl')}}
-    res['proxyLedgerSnapshotConsistent'] = lsnap['ledgerSnapshotConsistent']
-    res['proxyLedgerSnapshotBoundaryMode'] = lsnap['ledgerSnapshotBoundaryMode']
-    res['proxyLedgerSnapshotReason'] = lsnap['ledgerSnapshotReason']
-    if not is_strict_bool_true(lsnap['ledgerSnapshotConsistent']):
-        res['ok'] = False
-        res['collectionFault'] = True
-        res['error'] = f"proxy_ledger_snapshot_ambiguous:{{lsnap['ledgerSnapshotReason']}}"
-    elif since_val is not None:
-        res['newLedgerRecords'] = lsnap['newLedgerRecords']
+            post_raw = {{
+                'statusDoc': json.loads((sdir / 'status.json').read_text(encoding='utf-8')),
+                'watchdogDoc': json.loads((sdir / 'watchdog.json').read_text(encoding='utf-8')),
+                'cfgText': cpath.read_text(encoding='utf-8'),
+                'showStatCsv': _read_unix_stream_all(sock_path, payload=b'show stat\\n', timeout_sec=2.5),
+            }}
+            post_ms = round((time.monotonic() - t_post0) * 1000.0, 2)
+            res = evaluate_proxy_readonly_sandwich(
+                pre_raw,
+                body_dump,
+                post_raw,
+                current_manifest_exists=(sdir / 'current-manifest.json').exists(),
+                fixed_target_evidence_spec=None,
+            )
+
+        res['proxySchedulePart'] = {{
+            'ok': bool(tm_p.returncode == 0 and isinstance(ref_doc, dict)),
+            'proxyTimers': p_timers,
+            'refreshStatus': ref_doc,
+            'proxyLedgerTailByCategory': _tail_by_cat(sdir / 'download-ledger.jsonl'),
+        }}
+        if not isinstance(ref_doc, dict):
+            res['ok'] = False
+            res['collectionFault'] = True
+            res['error'] = res.get('error') or 'missing_refresh_status'
+
+        res['proxyLedgerSnapshotConsistent'] = lsnap['ledgerSnapshotConsistent']
+        res['proxyLedgerSnapshotBoundaryMode'] = lsnap['ledgerSnapshotBoundaryMode']
+        res['proxyLedgerSnapshotReason'] = lsnap['ledgerSnapshotReason']
+        if not is_strict_bool_true(lsnap['ledgerSnapshotConsistent']):
+            res['ok'] = False
+            res['collectionFault'] = True
+            res['error'] = f"proxy_ledger_snapshot_ambiguous:{{lsnap['ledgerSnapshotReason']}}"
+        elif since_val is not None:
+            res['newLedgerRecords'] = lsnap['newLedgerRecords']
+    except Exception as exc:
+        r2_err = time.time()
+        m2_err = time.monotonic()
+        err_doc = {{
+            'ok': False,
+            'collectionFault': True,
+            'error': f'forced_proxy_responder_read_failed:{{type(exc).__name__}}',
+            'remoteClock': {{
+                'remoteEnterWallTs': r0_wall,
+                'remotePyStartWallTs': r1_wall,
+                'remoteExitWallTs': r2_err,
+                'remotePyMonoSec': round(m2_err - m1, 6),
+            }},
+        }}
+        print(json.dumps(err_doc, separators=(',', ':')), flush=True)
+        return 0
+
     r2_wall = time.time()
     m2 = time.monotonic()
     res['remoteTimingMs'] = {{'preFenceMs': pre_ms, 'dumpHostStateMs': body_ms, 'postFenceMs': post_ms, 'totalRemotePyMs': round((m2 - m1) * 1000.0, 2)}}
