@@ -487,6 +487,21 @@ def _is_wd_tick_in_progress_from_row(row: dict[str, Any]) -> bool:
     )
 
 
+REQUIRED_FIVE_ROUTE_KEYS = (
+    'currentGeneration',
+    'activePrimarySlot',
+    'activePrimaryEndpoint',
+    'upPrimaries',
+    'activeBackup',
+)
+
+
+def _parse_strict_octal_mode(val: Any) -> int | None:
+    if not isinstance(val, str) or not re.fullmatch(r'0o[0-7]{3,4}', val):
+        return None
+    return int(val, 8)
+
+
 def _is_synthetic_rehearsal_declaration(report_doc: dict[str, Any]) -> bool:
     mode_l = str(report_doc.get('modeLabel') or '').strip().lower()
     cli_l = str(report_doc.get('executionClientAndSshMethod') or '').strip().lower()
@@ -618,8 +633,8 @@ def validate_channel_security_and_cleanup_audit(
         expect_live = (origin == 'live_host_openssh_control_master')
         if is_live is not expect_live:
             errs.append(f'channel_isLiveHostEvidence_inconsistent_with_origin:{origin}')
-        if not expect_live and not is_strict_bool_false(sub_live):
-            errs.append('loopback_selftest_cannot_claim_substitutesLiveHostAcceptance_true')
+        if sub_live is not expect_live:
+            errs.append(f'channel_substitutesLiveHostAcceptance_inconsistent_with_origin:{origin}')
         if expect_live and _is_synthetic_rehearsal_declaration(report_doc):
             errs.append('synthetic_rehearsal_declaration_cannot_claim_live_host_openssh_evidence')
         if sec_mode != 'real_openssh_control_master':
@@ -627,17 +642,97 @@ def validate_channel_security_and_cleanup_audit(
         if sec.get('strictHostKeyChecking') != 'yes':
             errs.append('openssh_evidence_missing_strictHostKeyChecking_yes')
         tmpfs_v = sec.get('tmpfsRuntimeVerification')
-        if not isinstance(tmpfs_v, dict) or tmpfs_v.get('fsType') != 'tmpfs' or tmpfs_v.get('mode') != '0700':
+        tmpfs_uid: int | None = None
+        if (
+            not isinstance(tmpfs_v, dict)
+            or not all(k in tmpfs_v for k in ('mountPoint', 'fsType', 'mode', 'uid'))
+            or not isinstance(tmpfs_v.get('mountPoint'), str)
+            or not tmpfs_v['mountPoint'].startswith('/')
+            or tmpfs_v.get('fsType') != 'tmpfs'
+            or tmpfs_v.get('mode') != '0700'
+            or not is_strict_nonneg_int(tmpfs_v.get('uid'))
+        ):
             errs.append('openssh_evidence_invalid_tmpfsRuntimeVerification')
+        else:
+            tmpfs_uid = int(tmpfs_v['uid'])
+
         cred_v = sec.get('sshCredentialAndHostKeyVerification')
+        req_cred_keys = (
+            'knownHostsEntriesCount',
+            'knownHostsMode',
+            'knownHostsOwnerUid',
+            'dedicatedIdentityRequired',
+            'defaultIdentityFallbackDisabled',
+            'keyFileUsedInPlace',
+            'keyCopied',
+            'keyOwnerUid',
+            'keyParentMode',
+            'keyMode',
+            'keyInode',
+            'keyMountPoint',
+            'keyFsType',
+        )
         if not isinstance(cred_v, dict) or len(cred_v) == 0:
             errs.append('openssh_evidence_missing_sshCredentialAndHostKeyVerification')
+        else:
+            miss_cred = [ck for ck in req_cred_keys if ck not in cred_v]
+            if miss_cred:
+                errs.append(f"openssh_evidence_incomplete_sshCredentialAndHostKeyVerification:missing_{','.join(miss_cred)}")
+            else:
+                if not is_strict_nonneg_int(cred_v.get('knownHostsEntriesCount')) or int(cred_v['knownHostsEntriesCount']) < 1:
+                    errs.append(f"openssh_evidence_invalid_knownHostsEntriesCount:{cred_v.get('knownHostsEntriesCount')!r}")
+                kh_m = _parse_strict_octal_mode(cred_v.get('knownHostsMode'))
+                if kh_m is None or (kh_m & 0o133) != 0 or (kh_m & 0o400) == 0:
+                    errs.append(f"openssh_evidence_invalid_knownHostsMode:{cred_v.get('knownHostsMode')!r}")
+                if not is_strict_bool_true(cred_v.get('dedicatedIdentityRequired')):
+                    errs.append('openssh_evidence_dedicatedIdentityRequired_must_be_true')
+                if not is_strict_bool_true(cred_v.get('defaultIdentityFallbackDisabled')):
+                    errs.append('openssh_evidence_inner_defaultIdentityFallbackDisabled_must_be_true')
+                if not is_strict_bool_true(cred_v.get('keyFileUsedInPlace')):
+                    errs.append('openssh_evidence_keyFileUsedInPlace_must_be_true')
+                if not is_strict_bool_false(cred_v.get('keyCopied')):
+                    errs.append('openssh_evidence_inner_keyCopied_must_be_false')
+                k_uid = cred_v.get('keyOwnerUid')
+                kh_uid = cred_v.get('knownHostsOwnerUid')
+                if not is_strict_nonneg_int(k_uid):
+                    errs.append('openssh_evidence_invalid_keyOwnerUid')
+                elif tmpfs_uid is not None and int(k_uid) != tmpfs_uid:
+                    errs.append(f'openssh_evidence_keyOwnerUid_mismatch_vs_tmpfs_uid:{k_uid}_vs_{tmpfs_uid}')
+                if not is_strict_nonneg_int(kh_uid):
+                    errs.append('openssh_evidence_invalid_knownHostsOwnerUid')
+                elif is_strict_nonneg_int(k_uid) and int(kh_uid) not in (int(k_uid), 0):
+                    errs.append(f'openssh_evidence_invalid_knownHostsOwnerUid_owner:{kh_uid}')
+                kp_m = _parse_strict_octal_mode(cred_v.get('keyParentMode'))
+                if kp_m is None or (kp_m & 0o077) != 0 or (kp_m & 0o400) == 0:
+                    errs.append(f"openssh_evidence_invalid_keyParentMode:{cred_v.get('keyParentMode')!r}")
+                k_m = _parse_strict_octal_mode(cred_v.get('keyMode'))
+                if k_m is None or (k_m & 0o177) != 0 or (k_m & 0o400) == 0:
+                    errs.append(f"openssh_evidence_invalid_keyMode:{cred_v.get('keyMode')!r}")
+                k_ino = cred_v.get('keyInode')
+                if not isinstance(k_ino, list) or len(k_ino) != 2 or not all(is_strict_nonneg_int(x) and int(x) > 0 for x in k_ino):
+                    errs.append('openssh_evidence_invalid_keyInode')
+                k_mp = cred_v.get('keyMountPoint')
+                forbid_mps = ('/tmp', '/var/tmp', '/dev/shm', '/run', '/var/run')
+                if not isinstance(k_mp, str) or not k_mp.startswith('/') or any(k_mp == fp or k_mp.startswith(fp + '/') for fp in forbid_mps):
+                    errs.append(f'openssh_evidence_invalid_or_ephemeral_keyMountPoint:{k_mp!r}')
+                k_fs = cred_v.get('keyFsType')
+                if not isinstance(k_fs, str) or not k_fs.strip() or k_fs in ('tmpfs', 'ramfs', 'devtmpfs'):
+                    errs.append(f'openssh_evidence_invalid_or_ephemeral_keyFsType:{k_fs!r}')
+
         if not is_strict_bool_true(cu.get('muxExitInvoked')):
             errs.append('openssh_evidence_muxExitInvoked_must_be_true')
         if not is_strict_bool(cu.get('muxExitTimedOut')):
             errs.append('openssh_evidence_muxExitTimedOut_not_bool')
-        elif cu.get('muxExitTimedOut') is False and cu.get('muxExitReturnCode') != 0:
-            errs.append(f"openssh_evidence_nonzero_muxExitReturnCode:{cu.get('muxExitReturnCode')!r}")
+        else:
+            mux_rc = cu.get('muxExitReturnCode')
+            if isinstance(mux_rc, bool):
+                errs.append(f'openssh_evidence_muxExitReturnCode_cannot_be_bool:{mux_rc!r}')
+            elif cu.get('muxExitTimedOut') is False:
+                if type(mux_rc) is not int or mux_rc != 0:
+                    errs.append(f'openssh_evidence_nonzero_or_invalid_muxExitReturnCode:{mux_rc!r}')
+            else:
+                if mux_rc is not None and (type(mux_rc) is not int or mux_rc == 0):
+                    errs.append(f'openssh_evidence_contradictory_timeout_muxExitReturnCode:{mux_rc!r}')
         if not is_strict_nonneg_int(cu.get('muxMasterPidRecorded')) or int(cu['muxMasterPidRecorded']) <= 0:
             errs.append('openssh_evidence_missing_muxMasterPidRecorded')
         if not is_strict_bool_true(cu.get('muxMasterIdentityVerified')):
@@ -651,7 +746,13 @@ def validate_channel_security_and_cleanup_audit(
         )
         for idx_r, r_chk in enumerate(all_r):
             leg_m = r_chk.get('sshLegMetrics') if isinstance(r_chk, dict) else None
-            if not isinstance(leg_m, dict) or not is_strict_bool_true(leg_m.get('proxyLegOk')) or not is_strict_bool_true(leg_m.get('measLegOk')):
+            if (
+                not isinstance(leg_m, dict)
+                or not is_strict_bool_true(leg_m.get('proxyLegOk'))
+                or not is_strict_bool_true(leg_m.get('measLegOk'))
+                or not is_finite_number(leg_m.get('endToEndDualSshMs'))
+                or float(leg_m['endToEndDualSshMs']) <= 0.0
+            ):
                 errs.append(f'openssh_evidence_row_{idx_r}_missing_verified_sshLegMetrics')
                 break
 
@@ -686,6 +787,14 @@ def _verify_row_reclassification_legitimacy(row: dict[str, Any]) -> tuple[bool, 
     wd_running = _is_wd_tick_in_progress_from_row(row)
     if row.get('watchdogTimerStateKnown') is False and not wd_running:
         return False, 'watchdog_timer_state_unknown_while_timer_not_running'
+    if 'watchdogPeriodSec' not in row:
+        return False, 'missing_watchdogPeriodSec_key'
+    wp_val = row['watchdogPeriodSec']
+    if wp_val is None:
+        if not wd_running:
+            return False, 'watchdogPeriodSec_null_without_confirmed_watchdog_running'
+    elif not is_strict_nonneg_int(wp_val) or int(wp_val) <= 0:
+        return False, f'watchdogPeriodSec_invalid_type_or_nonpositive:{wp_val!r}'
 
     if not is_strict_bool(row.get('reclassificationApplied')):
         return False, 'reclassificationApplied_not_bool'
@@ -722,15 +831,73 @@ def _verify_row_reclassification_legitimacy(row: dict[str, Any]) -> tuple[bool, 
     if ctype == 'observe':
         five_rt = row.get('fiveRouteFields')
         gv = row.get('gateVerdicts')
+        if not isinstance(five_rt, dict) or not all(rk in five_rt for rk in REQUIRED_FIVE_ROUTE_KEYS):
+            return False, 'observe_row_missing_required_fiveRouteFields_keys'
+        for rk in REQUIRED_FIVE_ROUTE_KEYS:
+            rv = five_rt[rk]
+            if rv in ('<MISSING>', '<MISSING_KEY>') or isinstance(rv, bool):
+                return False, f'observe_row_invalid_fiveRouteFields_{rk}'
+        cg = five_rt['currentGeneration']
+        ps = five_rt['activePrimarySlot']
+        pe = five_rt['activePrimaryEndpoint']
+        ups = five_rt['upPrimaries']
+        ab = five_rt['activeBackup']
+        if cg is None:
+            grs = row.get('generationRolloverState') if isinstance(row.get('generationRolloverState'), dict) else {}
+            st_ag = grs.get('statusAnonGeneration')
+            if not gen_roll and (not isinstance(st_ag, str) or st_ag in ('', 'G-00000000')):
+                return False, 'observe_row_null_currentGeneration_without_rollover_status_generation'
+        elif not isinstance(cg, str) or not cg.strip() or cg == 'G-00000000':
+            return False, 'observe_row_invalid_currentGeneration'
+        if ps is not None and (not isinstance(ps, str) or not ps.strip()):
+            return False, 'observe_row_invalid_activePrimarySlot'
+        if pe is not None and (not isinstance(pe, str) or not pe.strip()):
+            return False, 'observe_row_invalid_activePrimaryEndpoint'
+        if not isinstance(ups, list) or not all(isinstance(x, str) and len(x.strip()) > 0 for x in ups):
+            return False, 'observe_row_invalid_upPrimaries'
+        if ab is not None and (not isinstance(ab, str) or not ab.strip()):
+            return False, 'observe_row_invalid_activeBackup'
+
+        req_gv_keys = (
+            'gate1Passed',
+            'gate2Passed',
+            'gate3Passed',
+            'technicalThreeGatesAllPass',
+            'onlineExperimentAuthorized',
+            'gate1Reasons',
+            'gate2Reasons',
+            'gate3Reasons',
+        )
+        if not isinstance(gv, dict) or not all(gk in gv for gk in req_gv_keys):
+            return False, 'observe_row_missing_required_gateVerdicts_keys'
         if (
-            not isinstance(five_rt, dict)
-            or 'activeBackup' not in five_rt
-            or five_rt.get('activeBackup') == '<MISSING>'
-            or not isinstance(five_rt.get('upPrimaries'), list)
+            not is_strict_bool(gv.get('gate1Passed'))
+            or not is_strict_bool(gv.get('gate2Passed'))
+            or not is_strict_bool(gv.get('gate3Passed'))
+            or not is_strict_bool(gv.get('technicalThreeGatesAllPass'))
+            or not is_strict_bool_false(gv.get('onlineExperimentAuthorized'))
         ):
-            return False, 'observe_row_missing_or_invalid_fiveRouteFields'
-        if not isinstance(gv, dict) or not is_strict_bool_false(gv.get('onlineExperimentAuthorized')):
-            return False, 'observe_row_missing_or_invalid_gateVerdicts'
+            return False, 'observe_row_invalid_gateVerdicts_booleans'
+        for gi in (1, 2, 3):
+            gr_list = gv.get(f'gate{gi}Reasons')
+            if not isinstance(gr_list, list) or not all(isinstance(x, str) and len(x) > 0 for x in gr_list):
+                return False, f'observe_row_invalid_gate{gi}Reasons'
+            if (len(gr_list) == 0) != gv[f'gate{gi}Passed']:
+                return False, f'observe_row_gate{gi}_verdict_reasons_contradiction'
+        if gv['technicalThreeGatesAllPass'] != (gv['gate1Passed'] and gv['gate2Passed'] and gv['gate3Passed']):
+            return False, 'observe_row_technicalThreeGatesAllPass_contradiction'
+        if (row.get('outcomeClassification') == 'TECHNICAL_GATES_READY_AWAITING_AUTH') != (gv['technicalThreeGatesAllPass'] is True):
+            return False, 'observe_row_outcomeClassification_vs_three_gates_contradiction'
+        if gv['gate2Passed'] is True:
+            if (
+                not isinstance(cg, str)
+                or not isinstance(ps, str)
+                or not isinstance(pe, str)
+                or ab is not None
+                or len(ups) == 0
+                or ps not in ups
+            ):
+                return False, 'observe_row_gate2Passed_true_contradicts_fiveRouteFields'
     elif ctype == 'nonempty_readback':
         vrecs = row.get('verifiedRecords')
         if not isinstance(vrecs, list) or len(vrecs) == 0:
@@ -769,7 +936,59 @@ def _evaluate_raw_rows_with_fixed_rules(
     if report_doc.get('onlineExperimentAuthorized') is not False:
         reasons.append('onlineExperimentAuthorized_must_be_false')
 
+    # 2. Polling contract, thresholds, & allowed jitter bounds (NEVER rely on fallback defaults when contract is empty/missing!)
+    p_contract_raw = report_doc.get('pollingContract')
+    p_contract_present = isinstance(p_contract_raw, dict) and len(p_contract_raw) > 0
+    p_contract = p_contract_raw if p_contract_present else {}
+    req_poll_keys = (
+        'targetDurationSec',
+        'targetPairs',
+        'cycleIntervalSec',
+        'allowedJitterSec',
+        'maxAllowedAdjacentGapSec',
+    )
     if enforce_untampered_doc_thresholds:
+        if (
+            not p_contract_present
+            or not all(pk in p_contract for pk in req_poll_keys)
+            or not is_finite_number(p_contract.get('targetDurationSec'))
+            or not is_strict_nonneg_int(p_contract.get('targetPairs'))
+            or not is_finite_number(p_contract.get('cycleIntervalSec'))
+            or not is_finite_number(p_contract.get('allowedJitterSec'))
+            or not is_finite_number(p_contract.get('maxAllowedAdjacentGapSec'))
+        ):
+            reasons.append('missing_or_incomplete_pollingContract')
+            polling_contract_ok = False
+            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
+            eff_jitter = FORMAL_MAX_ALLOWED_JITTER_SEC
+        else:
+            doc_tdur = float(p_contract['targetDurationSec'])
+            doc_tpairs = int(p_contract['targetPairs'])
+            doc_cyc = float(p_contract['cycleIntervalSec'])
+            doc_jit = float(p_contract['allowedJitterSec'])
+            doc_gap = float(p_contract['maxAllowedAdjacentGapSec'])
+            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
+            eff_jitter = min(FORMAL_MAX_ALLOWED_JITTER_SEC, max(0.0, doc_jit))
+            polling_contract_ok = (
+                abs(doc_tdur - FORMAL_TARGET_DURATION_SEC) <= 1e-6
+                and doc_tpairs == FORMAL_TARGET_PAIRS
+                and abs(doc_cyc - FORMAL_CYCLE_INTERVAL_SEC) <= 1e-6
+                and 0.0 <= doc_jit <= FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6
+                and abs(doc_gap - (doc_cyc + doc_jit)) <= 1e-3
+                and doc_gap <= FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6
+            )
+            if not polling_contract_ok:
+                reasons.append(
+                    f'non_formal_polling_contract:targetDur={doc_tdur}s,targetPairs={doc_tpairs},cycle={doc_cyc}s(need_4.0s),jitter={doc_jit}s(need_<=2.0s),gap={doc_gap}s'
+                )
+        ts_top = report_doc.get('timeSpan')
+        if not isinstance(ts_top, dict) or not is_finite_number(ts_top.get('targetDurationSec')) or abs(float(ts_top['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6:
+            reasons.append(f"non_formal_or_missing_targetDurationSec:{(ts_top or {}).get('targetDurationSec') if isinstance(ts_top, dict) else None}_need_960.0s")
+            polling_contract_ok = False
+        elif polling_contract_ok and abs(float(ts_top['targetDurationSec']) - float(p_contract['targetDurationSec'])) > 1e-6:
+            reasons.append('timeSpan_targetDurationSec_disagrees_with_pollingContract')
+            polling_contract_ok = False
+
         if 'acceptanceEvaluation' in report_doc:
             doc_acc = report_doc.get('acceptanceEvaluation')
             if not isinstance(doc_acc, dict) or not isinstance(doc_acc.get('thresholds'), dict) or len(doc_acc['thresholds']) == 0:
@@ -777,6 +996,8 @@ def _evaluate_raw_rows_with_fixed_rules(
             else:
                 d_thr = doc_acc['thresholds']
                 req_thr_keys = (
+                    'targetDurationSec',
+                    'targetPairs',
                     'minContinuousDurationSec',
                     'cycleIntervalSec',
                     'allowedJitterSec',
@@ -791,15 +1012,31 @@ def _evaluate_raw_rows_with_fixed_rules(
                 if miss_thr:
                     reasons.append(f"missing_required_threshold_keys:{','.join(miss_thr)}")
                 else:
+                    if not is_finite_number(d_thr.get('targetDurationSec')) or abs(float(d_thr['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6:
+                        reasons.append(f"non_formal_targetDurationSec_threshold:{d_thr.get('targetDurationSec')}")
+                    if not is_strict_nonneg_int(d_thr.get('targetPairs')) or int(d_thr['targetPairs']) != FORMAL_TARGET_PAIRS:
+                        reasons.append(f"non_formal_targetPairs_threshold:{d_thr.get('targetPairs')}")
                     if not is_finite_number(d_thr.get('minContinuousDurationSec')) or float(d_thr['minContinuousDurationSec']) < FORMAL_MIN_CONTINUOUS_DURATION_SEC:
                         reasons.append(f"lowered_formal_duration_threshold_in_document:{d_thr.get('minContinuousDurationSec')}s_lt_900.0s")
                     if not is_finite_number(d_thr.get('cycleIntervalSec')) or abs(float(d_thr['cycleIntervalSec']) - FORMAL_CYCLE_INTERVAL_SEC) > 1e-6:
                         reasons.append(f"non_formal_cycleIntervalSec_threshold_in_document:{d_thr.get('cycleIntervalSec')}")
                     if not is_finite_number(d_thr.get('allowedJitterSec')) or not (0.0 <= float(d_thr['allowedJitterSec']) <= FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6):
                         reasons.append(f"non_formal_allowedJitterSec_threshold_in_document:{d_thr.get('allowedJitterSec')}")
-                    if not is_finite_number(d_thr.get('maxAllowedAdjacentGapSec')) or float(d_thr['maxAllowedAdjacentGapSec']) > FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6:
+                    if (
+                        not is_finite_number(d_thr.get('maxAllowedAdjacentGapSec'))
+                        or float(d_thr['maxAllowedAdjacentGapSec']) > FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6
+                        or (
+                            is_finite_number(d_thr.get('cycleIntervalSec'))
+                            and is_finite_number(d_thr.get('allowedJitterSec'))
+                            and abs(float(d_thr['maxAllowedAdjacentGapSec']) - (float(d_thr['cycleIntervalSec']) + float(d_thr['allowedJitterSec']))) > 1e-3
+                        )
+                    ):
                         reasons.append(f"non_formal_maxAllowedAdjacentGapSec_threshold_in_document:{d_thr.get('maxAllowedAdjacentGapSec')}")
-                    if not is_strict_nonneg_int(d_thr.get('minExpectedIterations')) or int(d_thr['minExpectedIterations']) < FORMAL_MIN_EXPECTED_ITERATIONS:
+                    exp_min_iters_for_thr = max(
+                        FORMAL_MIN_EXPECTED_ITERATIONS,
+                        int(math.floor(FORMAL_MIN_CONTINUOUS_DURATION_SEC / round(eff_cycle + eff_jitter, 6))) + 1,
+                    )
+                    if not is_strict_nonneg_int(d_thr.get('minExpectedIterations')) or int(d_thr['minExpectedIterations']) < exp_min_iters_for_thr:
                         reasons.append(f"lowered_minExpectedIterations_threshold_in_document:{d_thr.get('minExpectedIterations')}")
                     if not is_finite_number(d_thr.get('maxDualHostWorstOffsetMs')) or not (0.0 < float(d_thr['maxDualHostWorstOffsetMs']) <= FORMAL_MAX_CLOCK_OFFSET_MS):
                         reasons.append('invalid_maxDualHostWorstOffsetMs_threshold')
@@ -809,48 +1046,16 @@ def _evaluate_raw_rows_with_fixed_rules(
                         reasons.append('invalid_maxPerCallElapsedMs_threshold')
                     if not is_strict_bool_true(d_thr.get('requireEveningPeak19To23Cst120sWatchdog')):
                         reasons.append('disabled_formal_evening_peak_requirement_in_document')
-                    if 'targetDurationSec' in d_thr and (not is_finite_number(d_thr['targetDurationSec']) or abs(float(d_thr['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6):
-                        reasons.append(f"non_formal_targetDurationSec_threshold:{d_thr.get('targetDurationSec')}")
-                    if 'targetPairs' in d_thr and d_thr.get('targetPairs') != FORMAL_TARGET_PAIRS:
-                        reasons.append(f"non_formal_targetPairs_threshold:{d_thr.get('targetPairs')}")
-
-    # 2. Polling contract & allowed jitter bounds (NEVER rely on fallback defaults when contract is empty/missing!)
-    p_contract_raw = report_doc.get('pollingContract')
-    p_contract_present = isinstance(p_contract_raw, dict) and len(p_contract_raw) > 0
-    p_contract = p_contract_raw if p_contract_present else {}
-    if enforce_untampered_doc_thresholds:
-        if (
-            not p_contract_present
-            or not is_finite_number(p_contract.get('cycleIntervalSec'))
-            or not is_finite_number(p_contract.get('allowedJitterSec'))
-            or not is_finite_number(p_contract.get('maxAllowedAdjacentGapSec'))
-        ):
-            reasons.append('missing_or_incomplete_pollingContract')
-            polling_contract_ok = False
-            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
-            eff_jitter = FORMAL_MAX_ALLOWED_JITTER_SEC
-        else:
-            doc_cyc = float(p_contract['cycleIntervalSec'])
-            doc_jit = float(p_contract['allowedJitterSec'])
-            doc_gap = float(p_contract['maxAllowedAdjacentGapSec'])
-            eff_cycle = FORMAL_CYCLE_INTERVAL_SEC
-            eff_jitter = min(FORMAL_MAX_ALLOWED_JITTER_SEC, max(0.0, doc_jit))
-            polling_contract_ok = (
-                abs(doc_cyc - FORMAL_CYCLE_INTERVAL_SEC) <= 1e-6
-                and 0.0 <= doc_jit <= FORMAL_MAX_ALLOWED_JITTER_SEC + 1e-6
-                and abs(doc_gap - (doc_cyc + doc_jit)) <= 1e-3
-                and doc_gap <= FORMAL_MAX_ADJACENT_GAP_SEC + 1e-6
-                and ('targetDurationSec' not in p_contract or (is_finite_number(p_contract['targetDurationSec']) and abs(float(p_contract['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) <= 1e-6))
-                and ('targetPairs' not in p_contract or p_contract.get('targetPairs') == FORMAL_TARGET_PAIRS)
-            )
-            if not polling_contract_ok:
-                reasons.append(
-                    f'non_formal_polling_contract:cycle={doc_cyc}s(need_4.0s),jitter={doc_jit}s(need_<=2.0s),gap={doc_gap}s'
-                )
-        ts_top = report_doc.get('timeSpan')
-        if not isinstance(ts_top, dict) or not is_finite_number(ts_top.get('targetDurationSec')) or abs(float(ts_top['targetDurationSec']) - FORMAL_TARGET_DURATION_SEC) > 1e-6:
-            reasons.append(f"non_formal_or_missing_targetDurationSec:{(ts_top or {}).get('targetDurationSec') if isinstance(ts_top, dict) else None}_need_960.0s")
-            polling_contract_ok = False
+                    if polling_contract_ok and all(is_finite_number(d_thr.get(k)) for k in ('targetDurationSec', 'cycleIntervalSec', 'allowedJitterSec', 'maxAllowedAdjacentGapSec')) and is_strict_nonneg_int(d_thr.get('targetPairs')):
+                        if (
+                            abs(float(d_thr['targetDurationSec']) - float(p_contract['targetDurationSec'])) > 1e-6
+                            or int(d_thr['targetPairs']) != int(p_contract['targetPairs'])
+                            or abs(float(d_thr['cycleIntervalSec']) - float(p_contract['cycleIntervalSec'])) > 1e-6
+                            or abs(float(d_thr['allowedJitterSec']) - float(p_contract['allowedJitterSec'])) > 1e-6
+                            or abs(float(d_thr['maxAllowedAdjacentGapSec']) - float(p_contract['maxAllowedAdjacentGapSec'])) > 1e-6
+                        ):
+                            reasons.append('pollingContract_disagrees_with_acceptanceEvaluation_thresholds')
+                            polling_contract_ok = False
     else:
         eff_cycle = (
             float(cycle_interval_sec)
@@ -1052,13 +1257,17 @@ def _evaluate_raw_rows_with_fixed_rules(
 
         if not (_is_evening_peak_cst(p_obs_ts) and _is_evening_peak_cst(m_obs_ts)):
             non_peak_calls += 1
-        wd_p = row.get('watchdogPeriodSec')
-        if wd_p == 120:
-            saw_120s_wd_period = True
-        elif wd_p is None and _is_wd_tick_in_progress_from_row(row):
-            pass
-        elif is_obs_row or ('watchdogPeriodSec' in row):
+        if 'watchdogPeriodSec' not in row:
+            missing_schema_rows += 1
             bad_wd_period_calls += 1
+        else:
+            wd_p = row['watchdogPeriodSec']
+            if type(wd_p) is int and wd_p == 120:
+                saw_120s_wd_period = True
+            elif wd_p is None and _is_wd_tick_in_progress_from_row(row):
+                pass
+            else:
+                bad_wd_period_calls += 1
 
         f_ok, _ = _verify_row_reclassification_legitimacy(row)
         if not f_ok:
@@ -1090,6 +1299,8 @@ def _evaluate_raw_rows_with_fixed_rules(
     seq_walk_errors: list[str] = []
     recomputed_proxy_new_recs = 0
     recomputed_meas_new_recs = 0
+    initial_p_cur: int | None = None
+    initial_m_cur: int | None = None
     running_p_cur: int | None = None
     running_m_cur: int | None = None
     running_p_hash: str | None = None
@@ -1163,6 +1374,8 @@ def _evaluate_raw_rows_with_fixed_rules(
                     seq_walk_errors.append('iter_1_missing_or_invalid_initial_observed_seq')
                     fault_rb_calls += 1
                     continue
+                initial_p_cur = int(p_obs_seq)
+                initial_m_cur = int(m_obs_seq)
                 running_p_cur = int(p_obs_seq)
                 running_m_cur = int(m_obs_seq)
 
@@ -1356,11 +1569,13 @@ def _evaluate_raw_rows_with_fixed_rules(
             )
         )
         and (running_p_cur is None or (
-            seq_aud.get('proxyFinalSeq') == running_p_cur
+            seq_aud.get('proxyInitialSeq') == initial_p_cur
+            and seq_aud.get('proxyFinalSeq') == running_p_cur
             and seq_aud.get('totalNewProxyRecordsVerified') == recomputed_proxy_new_recs
         ))
         and (running_m_cur is None or (
-            seq_aud.get('measFinalSeq') == running_m_cur
+            seq_aud.get('measInitialSeq') == initial_m_cur
+            and seq_aud.get('measFinalSeq') == running_m_cur
             and seq_aud.get('totalNewMeasRecordsVerified') == recomputed_meas_new_recs
         ))
     )
@@ -1372,7 +1587,41 @@ def _evaluate_raw_rows_with_fixed_rules(
     if not seq_ok:
         reasons.append(f"ledger_four_point_or_hash_continuity_failed:{';'.join(seq_walk_errors[:4]) or 'audit_missing_or_mismatch'}")
 
+    recomp_g1 = sum(
+        1 for r in obs_rows
+        if isinstance(r, dict) and isinstance(r.get('gateVerdicts'), dict) and is_strict_bool_true(r['gateVerdicts'].get('gate1Passed'))
+    )
+    recomp_g2 = sum(
+        1 for r in obs_rows
+        if isinstance(r, dict) and isinstance(r.get('gateVerdicts'), dict) and is_strict_bool_true(r['gateVerdicts'].get('gate2Passed'))
+    )
+    recomp_g3 = sum(
+        1 for r in obs_rows
+        if isinstance(r, dict) and isinstance(r.get('gateVerdicts'), dict) and is_strict_bool_true(r['gateVerdicts'].get('gate3Passed'))
+    )
+    recomp_all3 = sum(
+        1 for r in obs_rows
+        if isinstance(r, dict) and isinstance(r.get('gateVerdicts'), dict) and is_strict_bool_true(r['gateVerdicts'].get('technicalThreeGatesAllPass'))
+    )
+    recomp_auth = sum(
+        1 for r in obs_rows
+        if isinstance(r, dict) and isinstance(r.get('gateVerdicts'), dict) and not is_strict_bool_false(r['gateVerdicts'].get('onlineExperimentAuthorized'))
+    )
+    recomp_obs_exp_rej = sum(1 for r in obs_rows if isinstance(r, dict) and r.get('outcomeClassification') == 'EXPECTED_REJECTION')
+    recomp_obs_ready = sum(1 for r in obs_rows if isinstance(r, dict) and r.get('outcomeClassification') == 'TECHNICAL_GATES_READY_AWAITING_AUTH')
+    recomp_obs_cls_fault = sum(
+        1 for r in obs_rows if not isinstance(r, dict) or r.get('outcomeClassification') == 'COLLECTION_FAULT' or r.get('isCollectionFault') is True
+    )
+    recomp_rb_cls_fault = sum(
+        1 for r in (emp_rows + non_rows) if not isinstance(r, dict) or r.get('outcomeClassification') == 'COLLECTION_FAULT' or r.get('isCollectionFault') is True
+    )
+    recomp_obs_cls_map = dict(Counter(r.get('outcomeClassification') for r in obs_rows if isinstance(r, dict)))
+    recomp_rb_cls_map = dict(Counter(r.get('outcomeClassification') for r in (emp_rows + non_rows) if isinstance(r, dict)))
+    recomp_all_cls_map = dict(Counter(r.get('outcomeClassification') for r in all_rows if isinstance(r, dict)))
+    recomp_raw_lbl_map = dict(Counter(r.get('rawOutcomeLabel') for r in all_rows if isinstance(r, dict)))
+
     adm_sum = report_doc.get('admissionAndFaultSeparationSummary')
+    gpc = adm_sum.get('gatePassCounts') if isinstance(adm_sum, dict) else None
     adm_summary_ok = (
         isinstance(adm_sum, dict)
         and len(adm_sum) > 0
@@ -1392,11 +1641,34 @@ def _evaluate_raw_rows_with_fixed_rules(
         and adm_sum.get('totalObserveSamples') == n_obs
         and adm_sum.get('totalReadbackSamples') == n_rb_total
         and adm_sum.get('totalCallsEvaluated') == len(all_rows)
-        and adm_sum.get('collectionFaultCount') == (int(adm_sum['observeCollectionFaultCount']) + int(adm_sum['readbackCollectionFaultCount']))
-        and (int(adm_sum['expectedRejectionCount']) + int(adm_sum['technicalGatesReadyAwaitingAuthCount']) + int(adm_sum['observeCollectionFaultCount'])) == n_obs
-        and isinstance(adm_sum.get('gatePassCounts'), dict)
-        and is_strict_nonneg_int(adm_sum['gatePassCounts'].get('onlineExperimentAuthorized'))
-        and int(adm_sum['gatePassCounts']['onlineExperimentAuthorized']) == 0
+        and adm_sum.get('observeCollectionFaultCount') == recomp_obs_cls_fault
+        and adm_sum.get('readbackCollectionFaultCount') == recomp_rb_cls_fault
+        and adm_sum.get('collectionFaultCount') == (recomp_obs_cls_fault + recomp_rb_cls_fault)
+        and adm_sum.get('expectedRejectionCount') == recomp_obs_exp_rej
+        and adm_sum.get('technicalGatesReadyAwaitingAuthCount') == recomp_obs_ready
+        and (recomp_obs_exp_rej + recomp_obs_ready + recomp_obs_cls_fault) == n_obs
+        and isinstance(gpc, dict)
+        and all(
+            is_strict_nonneg_int(gpc.get(gk))
+            for gk in (
+                'gate1_fieldCompleteness',
+                'gate2_fixedEndpointAndGeneration',
+                'gate3_safeExecutionWindow',
+                'technicalThreeGatesAllPass',
+                'onlineExperimentAuthorized',
+            )
+        )
+        and gpc.get('gate1_fieldCompleteness') == recomp_g1
+        and gpc.get('gate2_fixedEndpointAndGeneration') == recomp_g2
+        and gpc.get('gate3_safeExecutionWindow') == recomp_g3
+        and gpc.get('technicalThreeGatesAllPass') == recomp_all3
+        and gpc.get('onlineExperimentAuthorized') == 0
+        and recomp_auth == 0
+        and (recomp_obs_cls_fault > 0 or recomp_obs_ready == recomp_all3)
+        and adm_sum.get('observeOutcomeClassificationCounts') == recomp_obs_cls_map
+        and adm_sum.get('readbackOutcomeClassificationCounts') == recomp_rb_cls_map
+        and adm_sum.get('outcomeClassificationCounts') == recomp_all_cls_map
+        and adm_sum.get('rawOutcomeLabelCounts') == recomp_raw_lbl_map
     )
     if not adm_summary_ok:
         reasons.append('missing_empty_or_inconsistent_admissionAndFaultSeparationSummary')
@@ -1829,11 +2101,8 @@ def collect_rehearsal_session(
             'isCollectionFault': gates['isCollectionFault'],
             'collectionFaultReasons': gates['collectionFaultReasons'],
             'fiveRouteFields': {
-                'currentGeneration': obs.get('currentGeneration'),
-                'activePrimarySlot': obs.get('activePrimarySlot'),
-                'activePrimaryEndpoint': obs.get('activePrimaryEndpoint'),
-                'upPrimaries': obs.get('upPrimaries'),
-                'activeBackup': obs.get('activeBackup') if 'activeBackup' in obs else '<MISSING>',
+                rk: (obs[rk] if rk in obs else '<MISSING>')
+                for rk in REQUIRED_FIVE_ROUTE_KEYS
             },
             'standbyUpBackupsCount': obs.get('standbyUpBackupsCount'),
             'watchdogActive': obs.get('watchdogActive'),

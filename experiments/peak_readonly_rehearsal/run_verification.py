@@ -2585,59 +2585,154 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
             assert doc_rl['strictSingleFileAcceptancePassed'] is False
             assert any('live_host_evidence_required_rejected_origin' in r for r in doc_rl['rejectionReasons']), doc_rl
 
-        live_struct_doc = copy.deepcopy(valid_960_doc)
-        live_struct_doc['modeLabel'] = 'evening_peak_continuous_960s_rehearsal'
-        live_struct_doc['executionClientAndSshMethod'] = (
-            'Measurement host local read-only collector + dedicated-identity host-verified ControlMaster channel'
-        )
-        for r_all in live_struct_doc['observeRows'] + live_struct_doc['emptyReadbackRows'] + live_struct_doc['nonemptyReadbackRows']:
-            r_all['sshLegMetrics'] = {'proxyLegOk': True, 'measLegOk': True, 'endToEndDualSshMs': r_all['elapsedMs']}
-        live_struct_doc['channelSecurityAndCleanupAudit'] = {
-            'evidenceOrigin': 'live_host_openssh_control_master',
-            'isLiveHostEvidence': True,
-            'substitutesLiveHostAcceptance': True,
-            'securityVerification': {
-                'channelMode': 'real_openssh_control_master',
-                'strictHostKeyChecking': 'yes',
-                'privateKeyCopied': False,
-                'defaultIdentityFallbackDisabled': True,
-                'tmpfsRuntimeVerification': {'mountPoint': '/dev/shm', 'fsType': 'tmpfs', 'mode': '0700', 'uid': 1000},
-                'sshCredentialAndHostKeyVerification': {'keyMode': '0400', 'knownHostsVerified': True},
-            },
-            'cleanupVerification': {
-                'ok': True,
-                'cleanupState': 'verified_complete',
-                'verifiedComplete': True,
-                'cleanupAttempts': 1,
-                'channelMode': 'real_openssh_control_master',
-                'cleanedUp': True,
-                'muxExitInvoked': True,
-                'muxExitTimedOut': False,
-                'muxExitReturnCode': 0,
-                'muxMasterPidRecorded': 42424,
-                'muxMasterIdentityVerified': True,
-                'muxMasterPidTerminated': True,
-                'controlSocketRemoved': True,
-                'runtimeTmpfsDirRemoved': True,
-                'zeroKeyFilesEverCreatedInTmpfs': True,
-                'failureReasons': [],
-                'diagnostics': [],
-            },
-        }
-        live_jf = td / 'live_struct_schema_check.json'
-        live_jf.write_text(json.dumps(live_struct_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-        for script_name in ('verify_rehearsal_json.py', 'recalculate_rehearsal_metrics.py'):
-            p_live_ok = subprocess.run(
-                [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(live_jf), '--require-live-host-evidence'],
-                cwd=str(blank_cwd),
-                env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
-                capture_output=True,
-                text=True,
-                check=False,
+        def _promote_to_live_openssh_shape(src_d: dict[str, Any]) -> dict[str, Any]:
+            d_live = copy.deepcopy(src_d)
+            d_live['modeLabel'] = 'evening_peak_continuous_960s_rehearsal'
+            d_live['executionClientAndSshMethod'] = (
+                'Measurement host local read-only collector + dedicated-identity host-verified ControlMaster channel'
             )
-            assert p_live_ok.returncode == 0, p_live_ok.stdout
-            doc_lo = json.loads(p_live_ok.stdout)
-            assert doc_lo['strictSingleFileAcceptancePassed'] is True and doc_lo['liveStageBApprovalEligible'] is True
+            for r_all in d_live['observeRows'] + d_live['emptyReadbackRows'] + d_live['nonemptyReadbackRows']:
+                r_all['sshLegMetrics'] = {'proxyLegOk': True, 'measLegOk': True, 'endToEndDualSshMs': r_all['elapsedMs']}
+            d_live['channelSecurityAndCleanupAudit'] = {
+                'evidenceOrigin': 'live_host_openssh_control_master',
+                'isLiveHostEvidence': True,
+                'substitutesLiveHostAcceptance': True,
+                'securityVerification': {
+                    'channelMode': 'real_openssh_control_master',
+                    'strictHostKeyChecking': 'yes',
+                    'privateKeyCopied': False,
+                    'defaultIdentityFallbackDisabled': True,
+                    'tmpfsRuntimeVerification': {'mountPoint': '/dev/shm', 'fsType': 'tmpfs', 'mode': '0700', 'uid': 1000},
+                    'sshCredentialAndHostKeyVerification': {
+                        'knownHostsEntriesCount': 1,
+                        'knownHostsMode': '0o600',
+                        'knownHostsOwnerUid': 1000,
+                        'dedicatedIdentityRequired': True,
+                        'defaultIdentityFallbackDisabled': True,
+                        'keyFileUsedInPlace': True,
+                        'keyCopied': False,
+                        'keyOwnerUid': 1000,
+                        'keyParentMode': '0o700',
+                        'keyMode': '0o400',
+                        'keyInode': [9, 12345],
+                        'keyMountPoint': '/',
+                        'keyFsType': 'ext4',
+                    },
+                },
+                'cleanupVerification': {
+                    'ok': True,
+                    'cleanupState': 'verified_complete',
+                    'verifiedComplete': True,
+                    'cleanupAttempts': 1,
+                    'channelMode': 'real_openssh_control_master',
+                    'cleanedUp': True,
+                    'muxExitInvoked': True,
+                    'muxExitTimedOut': False,
+                    'muxExitReturnCode': 0,
+                    'muxMasterPidRecorded': 42424,
+                    'muxMasterIdentityVerified': True,
+                    'muxMasterPidTerminated': True,
+                    'controlSocketRemoved': True,
+                    'runtimeTmpfsDirRemoved': True,
+                    'zeroKeyFilesEverCreatedInTmpfs': True,
+                    'failureReasons': [],
+                    'diagnostics': [],
+                },
+            }
+            return d_live
+
+        live_struct_doc = _promote_to_live_openssh_shape(valid_960_doc)
+        live_nonempty_struct_doc = _promote_to_live_openssh_shape(valid_nonempty_960_doc)
+        live_wd_running_struct_doc = _promote_to_live_openssh_shape(valid_wd_running_960_doc)
+        # Confirm multi-primary explicit null slot/endpoint and active-watchdog-tick null period are preserved in positive controls!
+        assert live_struct_doc['observeRows'][0]['fiveRouteFields']['activePrimarySlot'] is None
+        assert live_struct_doc['observeRows'][0]['fiveRouteFields']['activePrimaryEndpoint'] is None
+        assert any(
+            r['watchdogTimerStateKnown'] is False and r['watchdogPeriodSec'] is None
+            for r in live_wd_running_struct_doc['observeRows']
+        )
+
+        live_mode_cases: list[tuple[str, dict[str, Any], bool]] = [
+            ('live_positive_control_multi_primary_null_preserved', live_struct_doc, True),
+            ('live_positive_control_with_nonempty_readback', live_nonempty_struct_doc, True),
+            ('live_positive_control_confirmed_watchdog_running_busy', live_wd_running_struct_doc, True),
+        ]
+
+        def _mut_live(src_l: dict[str, Any], fn_mut: Any) -> dict[str, Any]:
+            cp = copy.deepcopy(src_l)
+            fn_mut(cp)
+            return cp
+
+        live_neg_specs: list[tuple[str, dict[str, Any], Any]] = [
+            ('live_cleanupFalse', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['cleanupVerification'].__setitem__('ok', False)),
+            ('live_hostEntriesZero', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification']['sshCredentialAndHostKeyVerification'].__setitem__('knownHostsEntriesCount', 0)),
+            ('live_keyCopiedContradiction', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification']['sshCredentialAndHostKeyVerification'].__setitem__('keyCopied', True)),
+            ('live_credentialBlockUnrelated', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification'].__setitem__('sshCredentialAndHostKeyVerification', {'irrelevant': True})),
+            ('live_keyOwnerUidMismatchVsTmpfs', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification']['sshCredentialAndHostKeyVerification'].__setitem__('keyOwnerUid', 2000)),
+            ('live_keyOnTmpfsMountRejected', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification']['sshCredentialAndHostKeyVerification'].__setitem__('keyFsType', 'tmpfs')),
+            ('live_keyModeExecutable0700Rejected', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['securityVerification']['sshCredentialAndHostKeyVerification'].__setitem__('keyMode', '0o700')),
+            ('live_badExitTypeBoolFalse', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit']['cleanupVerification'].__setitem__('muxExitReturnCode', False)),
+            ('live_liveFlagContradiction', live_struct_doc, lambda d: d['channelSecurityAndCleanupAudit'].__setitem__('substitutesLiveHostAcceptance', False)),
+            ('live_missingCurrentGeneration', live_struct_doc, lambda d: d['observeRows'][0]['fiveRouteFields'].pop('currentGeneration')),
+            ('live_missingSlot', live_struct_doc, lambda d: d['observeRows'][0]['fiveRouteFields'].pop('activePrimarySlot')),
+            ('live_missingEndpoint', live_struct_doc, lambda d: d['observeRows'][0]['fiveRouteFields'].pop('activePrimaryEndpoint')),
+            ('live_missingBackup', live_struct_doc, lambda d: d['observeRows'][0]['fiveRouteFields'].pop('activeBackup')),
+            ('live_ambiguousNullSlotForgingGate2True', live_struct_doc, lambda d: (
+                d['observeRows'][0]['gateVerdicts'].__setitem__('gate2Passed', True),
+                d['observeRows'][0]['gateVerdicts'].__setitem__('gate2Reasons', []),
+            )),
+            ('live_targetPairsRemovedFromContract', live_struct_doc, lambda d: d['pollingContract'].pop('targetPairs')),
+            ('live_targetPairsRemovedFromThresholds', live_struct_doc, lambda d: d['acceptanceEvaluation']['thresholds'].pop('targetPairs')),
+            ('live_jitterDisagreesContractVsThresholds', live_struct_doc, lambda d: d.__setitem__(
+                'pollingContract', dict(d['pollingContract'], allowedJitterSec=1.0, maxAllowedAdjacentGapSec=5.0)
+            )),
+            ('live_jitterDisagreesThresholds1sVsContract2s', live_struct_doc, lambda d: (
+                d['acceptanceEvaluation']['thresholds'].__setitem__('allowedJitterSec', 1.0),
+                d['acceptanceEvaluation']['thresholds'].__setitem__('maxAllowedAdjacentGapSec', 5.0),
+            )),
+            ('live_reportedTotalWrong', live_struct_doc, lambda d: d['admissionAndFaultSeparationSummary'].__setitem__('totalObserveSamples', 1)),
+            ('live_allGatesPassWrong', live_struct_doc, lambda d: d['admissionAndFaultSeparationSummary']['gatePassCounts'].__setitem__('technicalThreeGatesAllPass', 240)),
+            ('live_gate1CountWrong', live_struct_doc, lambda d: d['admissionAndFaultSeparationSummary']['gatePassCounts'].__setitem__('gate1_fieldCompleteness', 0)),
+            ('live_gate2CountWrong', live_struct_doc, lambda d: d['admissionAndFaultSeparationSummary']['gatePassCounts'].__setitem__('gate2_fixedEndpointAndGeneration', 240)),
+            ('live_gate3CountWrong', live_struct_doc, lambda d: d['admissionAndFaultSeparationSummary']['gatePassCounts'].__setitem__('gate3_safeExecutionWindow', 0)),
+            ('live_serverDurationWrong', live_struct_doc, lambda d: d['timeSpan'].__setitem__('actualServerNtpSpanSec', 5)),
+            ('live_observe_watchdogPeriodRemoved', live_struct_doc, lambda d: d['observeRows'][0].pop('watchdogPeriodSec')),
+            ('live_emptyReadback_watchdogPeriodRemoved', live_struct_doc, lambda d: d['emptyReadbackRows'][0].pop('watchdogPeriodSec')),
+            ('live_nonemptyReadback_watchdogPeriodRemoved', live_nonempty_struct_doc, lambda d: d['nonemptyReadbackRows'][0].pop('watchdogPeriodSec')),
+            ('live_emptyReadback_watchdogPeriodNullWithoutRunning', live_struct_doc, lambda d: d['emptyReadbackRows'][0].__setitem__('watchdogPeriodSec', None)),
+            ('live_failedSshLeg', live_struct_doc, lambda d: d['observeRows'][0]['sshLegMetrics'].__setitem__('proxyLegOk', False)),
+        ]
+        for l_name, l_src, l_fn in live_neg_specs:
+            live_mode_cases.append((l_name, _mut_live(l_src, l_fn), False))
+
+        for l_name, l_doc, l_expect_pass in live_mode_cases:
+            live_jf = td / f'{l_name}.json'
+            live_jf.write_text(json.dumps(l_doc, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+            l_rcs: list[int] = []
+            for script_name in ('verify_rehearsal_json.py', 'recalculate_rehearsal_metrics.py'):
+                p_live = subprocess.run(
+                    [sys.executable, '-B', str(ROOT / script_name), '--rehearsal-json', str(live_jf), '--require-live-host-evidence'],
+                    cwd=str(blank_cwd),
+                    env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONDONTWRITEBYTECODE': '1'},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                l_rcs.append(p_live.returncode)
+                doc_lo = json.loads(p_live.stdout)
+                assert p_live.returncode == doc_lo['exitCode'], (l_name, script_name, p_live.returncode, doc_lo)
+                if l_expect_pass:
+                    assert p_live.returncode == 0, (l_name, script_name, doc_lo)
+                    assert doc_lo['strictSingleFileAcceptancePassed'] is True and doc_lo['liveStageBApprovalEligible'] is True
+                    assert live.evaluate_rehearsal_acceptance(l_doc)['acceptancePassed'] is True
+                else:
+                    assert p_live.returncode == 1, (l_name, script_name, doc_lo)
+                    assert doc_lo['strictSingleFileAcceptancePassed'] is False
+                    assert doc_lo.get('independentAcceptancePassed') is False, (l_name, doc_lo)
+                    assert isinstance(doc_lo.get('rejectionReasons'), list) and len(doc_lo['rejectionReasons']) >= 1, (l_name, doc_lo)
+                    assert live.evaluate_rehearsal_acceptance(l_doc)['acceptancePassed'] is False, (l_name, 'evaluate_rehearsal_acceptance')
+            assert l_rcs[0] == l_rcs[1], (l_name, l_rcs)
+            case_verdicts[l_name] = {'exitCodes': l_rcs, 'expectedPass': l_expect_pass, 'requireLiveHostEvidence': True}
 
     return {
         'allPassed': True,
@@ -2648,6 +2743,7 @@ def check_single_file_rehearsal_cli_and_env_contract() -> dict[str, Any]:
         'confirmedWatchdogRunningPreemptionPreserved': True,
         'twelveSec80PairsRejectedBothUnforgedAndForged': True,
         'channelCleanupAuditAndSyntheticVsLiveSeparationVerified': True,
+        'liveModeAdapterCredentialFiveRouteAndGateSummaryVerified': True,
         'valid960sExitCodes': case_verdicts['valid_960s_240pairs_both_true']['exitCodes'],
         'bothFalseShortSelfTestExitCodes': case_verdicts['short_20s_both_false_must_reject']['exitCodes'],
     }
